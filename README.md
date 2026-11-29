@@ -21,6 +21,10 @@ Deploy with the [NixOS module](docs/nixos.md). Native NixOS is the only
 supported deployment path. See [Nix packages](docs/nix-packages.md) for the
 packaged web server, management CLI, and assets.
 
+Previously published container images are retired and no longer receive updates,
+including security fixes. There is no container image for 3.0.0 or later. Migrate
+existing container deployments to the NixOS module.
+
 ## Settings
 
 Settings are managed by Pydantic and loaded from environment variables. Each
