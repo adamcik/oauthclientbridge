@@ -1,6 +1,6 @@
 [project]
 name = "oauthclientbridge"
-version = "2.1.0"
+version = "3.0.0"
 description = "Bridge OAuth2 Authorization Code Grants to Clients Grants"
 readme = "README.md"
 requires-python = "<3.13,>=3.12"
