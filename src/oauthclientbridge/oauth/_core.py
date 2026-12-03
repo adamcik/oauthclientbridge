@@ -95,7 +95,10 @@ def record_fetch_metrics(
     final_result = (
         UpstreamResult.TIMEOUT if status is None else upstream_result_for_status(status)
     )
-    if transport_error is not None and not transport_error.endswith("timeout"):
+    if transport_error is not None and transport_error not in {
+        "connection_timeout",
+        "read_timeout",
+    }:
         final_result = UpstreamResult.TRANSPORT_ERROR
     attributes: dict[str, Any] = {
         "operation": endpoint,
