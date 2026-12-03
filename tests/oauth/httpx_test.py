@@ -1,9 +1,11 @@
 """OAuth fetch contracts over the prepared HTTPS client."""
 
+import ssl
 from dataclasses import dataclass
 from http import HTTPStatus
 
 import anyio
+import httpx
 import pytest
 from opentelemetry import trace
 from opentelemetry.sdk.metrics.export import HistogramDataPoint, NumberDataPoint
@@ -12,7 +14,63 @@ from pytest_otel_capture import OTelMocker, assert_trace_header, latest_metric_d
 from oauthclientbridge import telemetry, types
 from oauthclientbridge.oauth import _httpx  # pyright: ignore[reportPrivateUsage] # Direct tracker and retry-delay tests.
 from oauthclientbridge.settings import FetchSettings, PrometheusSettings
+from tests import prometheus
 from tests.oauth_server import OAuthServer
+
+
+@dataclass(frozen=True)
+class TransportCategoryCase:
+    id: str
+    error: httpx.HTTPError
+    cause: BaseException | None
+    category: str
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        TransportCategoryCase(
+            id="reset",
+            error=httpx.ReadError(""),
+            cause=ConnectionResetError(104, "reset"),
+            category="connection_reset",
+        ),
+        TransportCategoryCase(
+            id="eof",
+            error=httpx.ReadError(""),
+            cause=anyio.EndOfStream(),
+            category="peer_closed",
+        ),
+        TransportCategoryCase(
+            id="tls-eof",
+            error=httpx.ReadError(""),
+            cause=ssl.SSLEOFError(),
+            category="peer_closed",
+        ),
+        TransportCategoryCase(
+            id="certificate",
+            error=httpx.ConnectError(""),
+            cause=ssl.SSLCertVerificationError(),
+            category="ssl_error",
+        ),
+        TransportCategoryCase(
+            id="protocol",
+            error=httpx.RemoteProtocolError(""),
+            cause=None,
+            category="remote_protocol_error",
+        ),
+        TransportCategoryCase(
+            id="write",
+            error=httpx.WriteError(""),
+            cause=None,
+            category="connection_error",
+        ),
+    ],
+    ids=lambda case: case.id,
+)
+def test_transport_failure_categories(case: TransportCategoryCase) -> None:
+    case.error.__cause__ = case.cause
+    assert _httpx._transport_category(case.error) == case.category
 
 
 @pytest.mark.anyio
@@ -151,6 +209,12 @@ async def test_suppressed_retry_keeps_the_connection(
     oauth_server: OAuthServer,
     otel_mock: OTelMocker,
 ) -> None:
+    labels = {"endpoint": "refresh_token", "decision": "skip", "reason": case.reason}
+    before = prometheus.sample_value(
+        telemetry.export_metrics(PrometheusSettings()),
+        "oauth_client_retry_decisions_total",
+        labels,
+    )
     oauth_server.expect("/token").respond(
         {}, status=503, headers={"Retry-After": str(case.retry_after)}
     )
@@ -180,8 +244,13 @@ async def test_suppressed_retry_keeps_the_connection(
         "oauth.upstream_grant_type": "refresh_token",
         "retry.reason": case.reason,
     }
-    assert (b'reason="' + case.reason.encode() + b'"} 1.0') in telemetry.export_metrics(
-        PrometheusSettings()
+    assert (
+        prometheus.sample_value(
+            telemetry.export_metrics(PrometheusSettings()),
+            "oauth_client_retry_decisions_total",
+            labels,
+        )
+        == before + 1
     )
 
 

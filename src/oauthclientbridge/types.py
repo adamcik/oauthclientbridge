@@ -70,4 +70,5 @@ class RetryCondition(StrEnum):
     UNAVAILABLE = "unavailable"
     RESOURCE_EXHAUSTED = "resource_exhausted"
     DEADLINE_EXCEEDED = "deadline_exceeded"
+    TRANSPORT_ERROR = "transport_error"
     UNKNOWN = "unknown"

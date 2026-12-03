@@ -90,16 +90,21 @@ def record_fetch_metrics(
     result: OAuthResponse,
     completed_retries: int,
     duration: float,
+    transport_error: telemetry.ClientResponseStatus | None = None,
 ) -> None:
     final_result = (
         UpstreamResult.TIMEOUT if status is None else upstream_result_for_status(status)
     )
+    if transport_error is not None and not transport_error.endswith("timeout"):
+        final_result = UpstreamResult.TRANSPORT_ERROR
     attributes: dict[str, Any] = {
         "operation": endpoint,
         "final.result": final_result,
     }
     if status:
         attributes["http.response.status_code"] = int(status)
+    if transport_error is not None:
+        attributes["transport.failure"] = transport_error
 
     telemetry.record_client_retries_metric(endpoint, status, completed_retries)
 

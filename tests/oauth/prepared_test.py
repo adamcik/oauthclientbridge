@@ -2,14 +2,17 @@ import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 
+import httpx
 import pytest
+from pytest_sentry_capture import SentryCapture
 
-from oauthclientbridge import oauth, transport, types
+from oauthclientbridge import db, logs, oauth, transport, types
 from oauthclientbridge.asgi import create_app
 from oauthclientbridge.settings import (
     FetchSettings,
     Settings,
 )
+from tests.conftest import TokenTuple
 from tests.http2_peer import HTTP2Peer, Response
 from tests.plugins.otel import OTelMocker
 
@@ -175,6 +178,190 @@ async def test_every_http_response_retry_uses_a_different_connection(
             ]
         finally:
             await client.aclose()
+
+
+@dataclass(frozen=True)
+class ReplayCase:
+    id: str
+    enabled: bool = True
+    grant: types.UpstreamGrantType = types.UpstreamGrantType.REFRESH_TOKEN
+    alpn: str = "h2"
+    losses: int = 1
+    attempts: int = 3
+    expected_operations: int = 2
+    success: bool = True
+    budget: int = 8
+    backoff: float = 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "case",
+    [
+        ReplayCase(id="h2-recovers"),
+        ReplayCase(id="h1-recovers", alpn="http/1.1"),
+        ReplayCase(id="opt-out", enabled=False, expected_operations=1, success=False),
+        ReplayCase(
+            id="authorization-code",
+            grant=types.UpstreamGrantType.AUTHORIZATION_CODE,
+            expected_operations=1,
+            success=False,
+        ),
+        ReplayCase(id="only-one-replay", losses=3, success=False),
+        ReplayCase(
+            id="attempt-limit", attempts=1, expected_operations=1, success=False
+        ),
+        ReplayCase(id="budget-limit", budget=0, expected_operations=1, success=False),
+        ReplayCase(
+            id="deadline-limit", backoff=100, expected_operations=1, success=False
+        ),
+    ],
+    ids=lambda case: case.id,
+)
+async def test_transport_replay_policy(
+    tmp_path: Path,
+    otel_mock: OTelMocker,
+    case: ReplayCase,
+) -> None:
+    async with HTTP2Peer(tmp_path, alpn=case.alpn) as peer:
+        peer.drop_responses = case.losses
+        peer.responses = [Response(status=200, body=_TOKEN)]
+        client = oauth.create_httpx_upstream_client(
+            FetchSettings(
+                retry_refresh_transport_errors=case.enabled,
+                total_attempts=case.attempts,
+                backoff_factor=case.backoff,
+                retry_budget_capacity=case.budget,
+                versions=("HTTP/2", "HTTP/1.1"),
+            ),
+            origin=peer.origin,
+            ssl_context=peer.trusted,
+        )
+        try:
+            await client.start()
+            result = await client.fetch(
+                peer.origin + "/token", case.grant, refresh_token="local-only"
+            )
+            assert ("access_token" in result) is case.success
+            assert len(peer.operations) == case.expected_operations
+            assert (
+                len({op.connection_id for op in peer.operations})
+                == case.expected_operations
+            )
+            assert all(op.body == b"refresh_token=local-only" for op in peer.operations)
+        finally:
+            await client.aclose()
+    spans = otel_mock.get_finished_spans()
+    fetch = next(span for span in spans if span.name.startswith("OAUTH "))
+    assert fetch.attributes["total_retries"] == case.expected_operations - 1
+    assert fetch.attributes["final.result"] == (
+        "success" if case.success else "transport_error"
+    )
+    failures = [event for event in fetch.events if event.name == "Transport failure"]
+    assert len(failures) == (
+        case.expected_operations - 1 if case.success else case.expected_operations
+    )
+    assert all(
+        event.attributes["transport.failure"]
+        in {
+            "connection_reset",
+            "peer_closed",
+            "read_error",
+            "remote_protocol_error",
+        }
+        for event in failures
+    )
+    if case.success:
+        assert "transport.failure" not in fetch.attributes
+    else:
+        assert fetch.attributes["transport.failure"] in {
+            "connection_reset",
+            "peer_closed",
+            "read_error",
+            "remote_protocol_error",
+        }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("losses", [1, 2], ids=["recovered", "exhausted"])
+@pytest.mark.usefixtures("initialized_database")
+async def test_only_final_transport_failure_reaches_sentry(
+    tmp_path: Path,
+    settings: Settings,
+    refresh_token: TokenTuple,
+    sentry_capture: SentryCapture,
+    losses: int,
+) -> None:
+    logs.init_logging(settings.log)
+    async with HTTP2Peer(tmp_path) as peer:
+        peer.drop_responses = losses
+        peer.responses = [Response(status=200, body=_TOKEN)]
+        settings.oauth.token_uri = peer.origin + "/token"
+        client = oauth.create_httpx_upstream_client(
+            FetchSettings(retry_refresh_transport_errors=True, backoff_factor=0),
+            origin=peer.origin,
+            ssl_context=peer.trusted,
+        )
+        try:
+            await client.start()
+            app = create_app(settings, fetch=client.fetch, initialize_runtime=False)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="https://bridge.example.com",
+            ) as http:
+                response = await http.post(
+                    "/token",
+                    data={
+                        "client_id": str(refresh_token.client_id),
+                        "client_secret": str(refresh_token.client_secret),
+                        "grant_type": "client_credentials",
+                    },
+                )
+            assert response.status_code == (200 if losses == 1 else 400)
+            assert len(peer.operations) == 2
+            assert (
+                db.lookup(refresh_token.client_id, settings.database).encrypted_token
+                is not None
+            )
+        finally:
+            await client.aclose()
+    sentry_capture.flush()
+    errors = [
+        event for event in sentry_capture.get_events() if event.get("level") == "error"
+    ]
+    assert len(errors) == (0 if losses == 1 else 1)
+
+
+@pytest.mark.anyio
+async def test_opt_in_does_not_replay_read_timeouts(
+    tmp_path: Path,
+    otel_mock: OTelMocker,
+) -> None:
+    async with HTTP2Peer(tmp_path) as peer:
+        client = oauth.create_httpx_upstream_client(
+            FetchSettings(
+                retry_refresh_transport_errors=True, timeout=0.2, backoff_factor=0
+            ),
+            origin=peer.origin,
+            ssl_context=peer.trusted,
+        )
+        try:
+            await client.start()
+            result = await client.fetch(
+                peer.origin + "/hold", types.UpstreamGrantType.REFRESH_TOKEN
+            )
+            assert result["error"] == "temporarily_unavailable"
+            assert len(peer.operations) == 1
+        finally:
+            await client.aclose()
+    fetch = next(
+        span
+        for span in otel_mock.get_finished_spans()
+        if span.name.startswith("OAUTH ")
+    )
+    assert fetch.attributes["final.result"] == "timeout"
+    assert fetch.attributes["transport.failure"] == "read_timeout"
+    assert fetch.attributes["total_retries"] == 0
 
 
 @pytest.mark.anyio
