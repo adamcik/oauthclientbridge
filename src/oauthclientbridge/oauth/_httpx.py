@@ -293,40 +293,47 @@ class HttpxUpstreamClient:
             response_status = HTTPStatus(response.status_code)
             response_size = len(response.content)
             return response
-        except transport.TransportNotReady as error:
+        except transport.TransportNotReady:
             response_status = "transport_unavailable"
             telemetry.record_client_error_metric(
                 grant_type, None, "transport_unavailable"
             )
-            return _send_failure(
-                error,
-                response_status,
-                OAuthError.TEMPORARILY_UNAVAILABLE,
-                "Provider prepared transport is unavailable.",
+            return _SendFailure(
+                response=OAuthError.TEMPORARILY_UNAVAILABLE.json(
+                    description="Provider prepared transport is unavailable."
+                ),
+                category="transport_unavailable",
+                connection_id=None,
             )
-        except httpx.ReadTimeout as error:
+        except httpx.ReadTimeout:
             response_status = "read_timeout"
-            return _send_failure(
-                error,
-                response_status,
-                OAuthError.TEMPORARILY_UNAVAILABLE,
-                "Request timed out while reading from provider.",
+            return _SendFailure(
+                response=OAuthError.TEMPORARILY_UNAVAILABLE.json(
+                    description="Request timed out while reading from provider."
+                ),
+                category="read_timeout",
+                connection_id=None,
             )
-        except httpx.TimeoutException as error:
+        except httpx.TimeoutException:
             response_status = "connection_timeout"
-            return _send_failure(
-                error,
-                response_status,
-                OAuthError.SERVER_ERROR,
-                "Request timed out while connecting to provider.",
+            return _SendFailure(
+                response=OAuthError.SERVER_ERROR.json(
+                    description="Request timed out while connecting to provider."
+                ),
+                category="connection_timeout",
+                connection_id=None,
             )
         except httpx.HTTPError as error:
             response_status = _transport_category(error)
-            return _send_failure(
-                error,
-                response_status,
-                OAuthError.SERVER_ERROR,
-                "An error occurred while connecting to the provider.",
+            connection_id = None
+            if isinstance(error, httpx.RequestError):
+                connection_id = error.request.extensions.get("prepared_connection_id")
+            return _SendFailure(
+                response=OAuthError.SERVER_ERROR.json(
+                    description="An error occurred while connecting to the provider."
+                ),
+                category=response_status,
+                connection_id=connection_id if isinstance(connection_id, int) else None,
             )
         finally:
             telemetry.record_client_response_metric(
@@ -347,22 +354,6 @@ class _SendFailure:
     response: OAuthResponse
     category: telemetry.ClientResponseStatus
     connection_id: int | None
-
-
-def _send_failure(
-    error: httpx.HTTPError,
-    category: telemetry.ClientResponseStatus,
-    oauth_error: OAuthError,
-    description: str,
-) -> _SendFailure:
-    connection_id = None
-    if isinstance(error, httpx.RequestError):
-        connection_id = error.request.extensions.get("prepared_connection_id")
-    return _SendFailure(
-        oauth_error.json(description=description),
-        category,
-        connection_id if isinstance(connection_id, int) else None,
-    )
 
 
 def _response_body(response: httpx.Response, settings: FetchSettings) -> OAuthResponse:
