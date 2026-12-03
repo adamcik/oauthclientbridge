@@ -182,6 +182,8 @@ class PreparedHTTPTransport(httpx.AsyncBaseTransport):
         self._leases[lease.id] = lease
         self._diagnostics.admission("admitted")
         self._emit("acquired", slot)
+        # Preserve the failed connection's identity even when no response arrives.
+        request.extensions["prepared_connection_id"] = slot.id
         try:
             response = await slot.wire.handle(request, lease.measurements)
         except BaseException as exc:

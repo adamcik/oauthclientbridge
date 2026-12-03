@@ -31,8 +31,8 @@ def create_upstream_client(
 class HttpxUpstreamClient:
     """Own prepared HTTPS, OAuth retries, and bounded fetch shutdown.
 
-    Start before serving traffic. Each permitted HTTP-response retry requires a
-    different connection; transport failures never authorize replay. TLS uses
+    Start before serving traffic. Each permitted retry requires a different
+    connection; ambiguous refresh replay requires an explicit opt-in. TLS uses
     normal CA and hostname verification, not provider certificate pinning.
     A supplied SSL context belongs to this client.
     """
@@ -85,7 +85,7 @@ class HttpxUpstreamClient:
             )
             try:
                 outcome = await self._fetch_outcome(
-                    uri, upstream_grant_type, data, auth
+                    uri, upstream_grant_type, data, auth, span
                 )
                 record_fetch_metrics(
                     span,
@@ -94,6 +94,7 @@ class HttpxUpstreamClient:
                     outcome.response,
                     outcome.completed_retries,
                     time.monotonic() - started,
+                    outcome.transport_error,
                 )
                 return outcome.response
             finally:
@@ -111,6 +112,7 @@ class HttpxUpstreamClient:
         grant_type: types.UpstreamGrantType,
         data: dict[str, str | None],
         auth: str | None,
+        span: trace.Span,
     ) -> "_FetchOutcome":
         settings = self._settings
         limiter = get_retry_limiter(
@@ -119,6 +121,8 @@ class HttpxUpstreamClient:
         timed_out_result: OAuthResponse | None = None
         status: HTTPStatus | None = None
         completed_retries = 0
+        transport_retries = 0
+        failure: _SendFailure | None = None
         try:
             with anyio.fail_after(settings.total_timeout):
                 deadline = anyio.current_time() + settings.total_timeout
@@ -133,62 +137,84 @@ class HttpxUpstreamClient:
                     if attempt == 0:
                         limiter.add(settings.retry_budget_refill_per_initial)
                     status = None
+                    failure = None
                     response = await self._send(uri, grant_type, data, auth)
-                    if not isinstance(response, httpx.Response):
-                        return _FetchOutcome(response, status, completed_retries)
-
-                    status = HTTPStatus(response.status_code)
-                    retry_after = parse_retry(response.headers.get("retry-after"))
-                    if response.is_redirect:
-                        result = OAuthError.SERVER_ERROR.json(
-                            description=f"Unhandled provider error (HTTP {response.status_code})."
+                    failure = response if isinstance(response, _SendFailure) else None
+                    if isinstance(response, _SendFailure):
+                        result = response.response
+                        connection_id = response.connection_id
+                        retry_after = 0
+                        reason = RetryCondition.TRANSPORT_ERROR
+                        span.add_event(
+                            "Transport failure",
+                            {
+                                "transport.failure": response.category,
+                                "oauth.upstream_grant_type": str(grant_type),
+                                "retry.attempt": attempt,
+                            },
                         )
+                        if not (
+                            settings.retry_refresh_transport_errors
+                            and grant_type == types.UpstreamGrantType.REFRESH_TOKEN
+                            and transport_retries == 0
+                            and response.category
+                            in {
+                                "connection_reset",
+                                "peer_closed",
+                                "remote_protocol_error",
+                                "read_error",
+                            }
+                            and connection_id is not None
+                        ):
+                            _record_suppressed_retry(grant_type, reason)
+                            return _FetchOutcome(
+                                result, status, completed_retries, response.category
+                            )
                     else:
-                        try:
-                            result = response.json()
-                        except ValueError:
-                            if status in settings.unavailable_status_codes:
-                                result = OAuthError.TEMPORARILY_UNAVAILABLE.json(
-                                    description="Provider is unavailable."
-                                )
-                            else:
-                                result = OAuthError.SERVER_ERROR.json(
-                                    description=f"Unhandled provider error (HTTP {response.status_code})."
-                                )
-
-                    outcome = token_endpoint_outcome(
-                        status,
-                        result,
-                        retry_status_codes=settings.retry_status_codes,
-                        error_types=settings.error_types,
-                    )
-                    if (
-                        not outcome.retryable
-                        and status.is_success
-                        and outcome.normalized_error is None
-                    ):
-                        return _FetchOutcome(result, status, completed_retries)
-
-                    description = result.get("error_description")
-                    result = (outcome.normalized_error or OAuthError.SERVER_ERROR).json(
-                        description=description
-                        if isinstance(description, str)
-                        else None
-                    )
-                    if not outcome.retryable:
-                        return _FetchOutcome(result, status, completed_retries)
+                        status = HTTPStatus(response.status_code)
+                        connection_id = response.extensions["prepared_connection_id"]
+                        retry_after = parse_retry(response.headers.get("retry-after"))
+                        result = _response_body(response, settings)
+                        outcome = token_endpoint_outcome(
+                            status,
+                            result,
+                            retry_status_codes=settings.retry_status_codes,
+                            error_types=settings.error_types,
+                        )
+                        if (
+                            not outcome.retryable
+                            and status.is_success
+                            and outcome.normalized_error is None
+                        ):
+                            return _FetchOutcome(result, status, completed_retries)
+                        description = result.get("error_description")
+                        result = (
+                            outcome.normalized_error or OAuthError.SERVER_ERROR
+                        ).json(
+                            description=description
+                            if isinstance(description, str)
+                            else None
+                        )
+                        if not outcome.retryable:
+                            return _FetchOutcome(result, status, completed_retries)
+                        reason = outcome.retry_condition or RetryCondition.UNKNOWN
 
                     if retry_after:
                         result["retry_after"] = retry_after
+                    failed_outcome = _FetchOutcome(
+                        result,
+                        status,
+                        completed_retries,
+                        failure.category if failure else None,
+                    )
                     telemetry.record_client_error_metric(
                         grant_type,
                         status,
-                        outcome.normalized_error or OAuthError.SERVER_ERROR,
+                        OAuthError(result["error"]),
                     )
-                    reason = outcome.retry_condition or RetryCondition.UNKNOWN
                     if attempt == settings.total_attempts - 1:
                         _record_suppressed_retry(grant_type, reason)
-                        return _FetchOutcome(result, status, completed_retries)
+                        return failed_outcome
 
                     timed_out_result = result
                     delay = (
@@ -206,26 +232,31 @@ class HttpxUpstreamClient:
                         _record_suppressed_retry(
                             grant_type, RetryCondition.DEADLINE_EXCEEDED
                         )
-                        return _FetchOutcome(result, status, completed_retries)
+                        return failed_outcome
                     if not limiter.consume():
                         _record_suppressed_retry(
                             grant_type, RetryCondition.BUDGET_EXHAUSTED
                         )
-                        return _FetchOutcome(result, status, completed_retries)
+                        return failed_outcome
                     telemetry.record_retry_decision_metric(
                         grant_type, RetryDecisionAction.RETRY, reason
                     )
                     if delay:
                         await _sleep(sleep_for)
                     try:
-                        await self._transport.replace_for_retry(
-                            response.extensions["prepared_connection_id"]
-                        )
+                        await self._transport.replace_for_retry(connection_id)
                     except httpx.HTTPError:
-                        return _FetchOutcome(result, status, completed_retries)
+                        return failed_outcome
+                    if failure is not None:
+                        transport_retries += 1
         except TimeoutError:
             if timed_out_result is not None:
-                return _FetchOutcome(timed_out_result, status, completed_retries)
+                return _FetchOutcome(
+                    timed_out_result,
+                    status,
+                    completed_retries,
+                    failure.category if failure else None,
+                )
             return _FetchOutcome(
                 OAuthError.SERVER_ERROR.json(
                     description="Request timed out while connecting to provider."
@@ -247,8 +278,8 @@ class HttpxUpstreamClient:
         grant_type: types.UpstreamGrantType,
         data: dict[str, str | None],
         auth: str | None,
-    ) -> httpx.Response | OAuthResponse:
-        """Send once; transport failures become terminal OAuth responses."""
+    ) -> "httpx.Response | _SendFailure":
+        """Send once; retain transport categories without exposing them to OAuth clients."""
         response_status: HTTPStatus | telemetry.ClientResponseStatus = (
             "unknown_exception"
         )
@@ -262,30 +293,40 @@ class HttpxUpstreamClient:
             response_status = HTTPStatus(response.status_code)
             response_size = len(response.content)
             return response
-        except transport.TransportNotReady:
+        except transport.TransportNotReady as error:
             response_status = "transport_unavailable"
             telemetry.record_client_error_metric(
                 grant_type, None, "transport_unavailable"
             )
-            return OAuthError.TEMPORARILY_UNAVAILABLE.json(
-                description="Provider prepared transport is unavailable."
+            return _send_failure(
+                error,
+                response_status,
+                OAuthError.TEMPORARILY_UNAVAILABLE,
+                "Provider prepared transport is unavailable.",
             )
-        except httpx.ReadTimeout:
+        except httpx.ReadTimeout as error:
             response_status = "read_timeout"
-            return OAuthError.TEMPORARILY_UNAVAILABLE.json(
-                description="Request timed out while reading from provider."
+            return _send_failure(
+                error,
+                response_status,
+                OAuthError.TEMPORARILY_UNAVAILABLE,
+                "Request timed out while reading from provider.",
             )
-        except httpx.TimeoutException:
+        except httpx.TimeoutException as error:
             response_status = "connection_timeout"
-            return OAuthError.SERVER_ERROR.json(
-                description="Request timed out while connecting to provider."
+            return _send_failure(
+                error,
+                response_status,
+                OAuthError.SERVER_ERROR,
+                "Request timed out while connecting to provider.",
             )
         except httpx.HTTPError as error:
-            response_status = (
-                "ssl_error" if _has_tls_cause(error) else "connection_error"
-            )
-            return OAuthError.SERVER_ERROR.json(
-                description="An error occurred while connecting to the provider."
+            response_status = _transport_category(error)
+            return _send_failure(
+                error,
+                response_status,
+                OAuthError.SERVER_ERROR,
+                "An error occurred while connecting to the provider.",
             )
         finally:
             telemetry.record_client_response_metric(
@@ -298,6 +339,64 @@ class _FetchOutcome:
     response: OAuthResponse
     status: HTTPStatus | None
     completed_retries: int
+    transport_error: telemetry.ClientResponseStatus | None = None
+
+
+@dataclass(frozen=True)
+class _SendFailure:
+    response: OAuthResponse
+    category: telemetry.ClientResponseStatus
+    connection_id: int | None
+
+
+def _send_failure(
+    error: httpx.HTTPError,
+    category: telemetry.ClientResponseStatus,
+    oauth_error: OAuthError,
+    description: str,
+) -> _SendFailure:
+    connection_id = None
+    if isinstance(error, httpx.RequestError):
+        connection_id = error.request.extensions.get("prepared_connection_id")
+    return _SendFailure(
+        oauth_error.json(description=description),
+        category,
+        connection_id if isinstance(connection_id, int) else None,
+    )
+
+
+def _response_body(response: httpx.Response, settings: FetchSettings) -> OAuthResponse:
+    if not response.is_redirect:
+        try:
+            return response.json()
+        except ValueError:
+            if HTTPStatus(response.status_code) in settings.unavailable_status_codes:
+                return OAuthError.TEMPORARILY_UNAVAILABLE.json(
+                    description="Provider is unavailable."
+                )
+    return OAuthError.SERVER_ERROR.json(
+        description=f"Unhandled provider error (HTTP {response.status_code})."
+    )
+
+
+def _transport_category(error: httpx.HTTPError) -> telemetry.ClientResponseStatus:
+    cause: BaseException | None = error
+    while cause is not None:
+        if isinstance(cause, ConnectionResetError):
+            return "connection_reset"
+        if isinstance(
+            cause,
+            (EOFError, anyio.EndOfStream, ssl.SSLEOFError, ssl.SSLZeroReturnError),
+        ):
+            return "peer_closed"
+        cause = cause.__cause__ or cause.__context__
+    if _has_tls_cause(error):
+        return "ssl_error"
+    if isinstance(error, httpx.RemoteProtocolError):
+        return "remote_protocol_error"
+    if isinstance(error, httpx.ReadError):
+        return "read_error"
+    return "connection_error"
 
 
 class _FetchTracker:

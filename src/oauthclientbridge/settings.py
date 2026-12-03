@@ -119,8 +119,7 @@ class FetchSettings(_CredentialSettings):
 
     Each worker owns one admitting connection and at most one preparing/draining
     replacement. Unavailable or saturated admission fails immediately. Every
-    permitted HTTP-response retry uses a different connection from its preceding
-    attempt. Transport failures never authorize replay of an OAuth POST.
+    permitted retry uses a different connection from its preceding attempt.
     """
 
     max_admission_age: float = Field(60, gt=0, allow_inf_nan=False)
@@ -148,6 +147,16 @@ class FetchSettings(_CredentialSettings):
 
     total_attempts: int = Field(3, ge=1)
     """Maximum initial and retry attempts for fetching OAuth data."""
+
+    retry_refresh_transport_errors: bool = False
+    """Allow one replay of a refresh POST after a remote close or read failure.
+
+    Opt in per provider only when availability outweighs ambiguous replay risk:
+    the provider may have consumed or rotated the refresh token before losing
+    the response. Authorization-code exchanges, timeouts, TLS verification
+    failures, and admission failures are never replayed by this option. The replay
+    uses a different connection and shares the attempt, deadline, and retry budget.
+    """
 
     retry_budget_capacity: int = 8
     """Per-process maximum number of outgoing retries held in budget."""

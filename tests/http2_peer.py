@@ -75,6 +75,7 @@ class HTTP2Peer:
         self.context, self.trusted = tls_contexts(directory, alpn)
         self.ca_path = directory / "ca.pem"
         self.responses: list[Response] = []
+        self.drop_responses = 0
         self.max_streams = max_streams
         self.accepted: list[Accepted] = []
         self.operations: list[Operation] = []
@@ -251,7 +252,7 @@ class HTTP2Peer:
                                     headers=headers,
                                 )
                             )
-                            if path == "/lost":
+                            if self._lose_response(path):
                                 channel.abort()
                                 lost = True
                                 break
@@ -324,6 +325,12 @@ class HTTP2Peer:
             return self.responses.pop(0)
         return Response(status=200, body=str(accepted.id).encode())
 
+    def _lose_response(self, path: str) -> bool:
+        if self.drop_responses:
+            self.drop_responses -= 1
+            return True
+        return path == "/lost"
+
     async def _http1(self, accepted: Accepted, reader: asyncio.StreamReader) -> None:
         engine = h11.Connection(h11.SERVER)
         headers: dict[str, str] = {}
@@ -358,7 +365,7 @@ class HTTP2Peer:
                 )
                 await self._notify()
                 assert accepted.writer is not None
-                if headers[":path"] == "/lost":
+                if self._lose_response(headers[":path"]):
                     accepted.writer.transport.abort()
                     return
                 response = self._response(accepted)

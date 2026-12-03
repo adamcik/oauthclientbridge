@@ -72,6 +72,10 @@ fallback_observer = _fallback.FallbackObserver
 
 type ClientErrorLabel = OAuthError | Literal["invalid_error", "transport_unavailable"]
 type ClientResponseStatus = Literal[
+    "connection_reset",
+    "peer_closed",
+    "remote_protocol_error",
+    "read_error",
     "connection_error",
     "connection_timeout",
     "proxy_error",
