@@ -6,7 +6,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
 
-import anyio
 import httpx
 import pytest
 from prometheus_client import parser
@@ -15,16 +14,14 @@ from starlette.testclient import TestClient
 
 from oauthclientbridge import crypto, db, oauth, telemetry, types
 from oauthclientbridge.asgi import create_app
-from oauthclientbridge.asgi_context import TokenStateRefresher
 from oauthclientbridge.settings import DatabaseSettings, Settings, TelemetrySettings
 from oauthclientbridge.telemetry import _prometheus as stats
 from tests.oauth_server import OAuthServer
 
-from .conftest import PostClient, ScriptedOAuth, TokenTuple
+from .conftest import PostClient, TokenTuple
 
 PRESENT_CLIENT_ID = types.ClientId(uuid.UUID("00000000-0000-0000-0000-000000000001"))
 REVOKED_CLIENT_ID = types.ClientId(uuid.UUID("00000000-0000-0000-0000-000000000002"))
-MISSING_CLIENT_ID = types.ClientId(uuid.UUID("00000000-0000-0000-0000-000000000003"))
 ENCRYPTED_TOKEN = types.EncryptedToken(b"placeholder")
 
 
@@ -142,16 +139,12 @@ def test_metrics_uses_max_aggregation_for_build_info():
     assert stats.BuildInfoGauge._multiprocess_mode == "max"  # pyright: ignore[reportPrivateUsage] # Direct implementation test.
 
 
-@pytest.mark.anyio
-async def test_metrics_exposes_token_state_counts(
+def test_metrics_exposes_token_state_counts(
     asgi_client: httpx.Client, settings: Settings
 ):
     db.insert(PRESENT_CLIENT_ID, ENCRYPTED_TOKEN, settings.database)
     db.insert(REVOKED_CLIENT_ID, ENCRYPTED_TOKEN, settings.database)
     db.update(REVOKED_CLIENT_ID, None, settings.database)
-    refresher = TokenStateRefresher(settings.database)
-    async with anyio.create_task_group() as group:
-        await refresher.start(group)
 
     resp = asgi_client.get("/metrics")
 
@@ -164,61 +157,13 @@ def test_metrics_uses_mostrecent_aggregation_for_token_state_counts():
     assert stats.TokenStateGauge._multiprocess_mode == "mostrecent"  # pyright: ignore[reportPrivateUsage] # Direct implementation test.
 
 
-@pytest.mark.anyio
-async def test_metrics_refreshes_token_states_when_requested(
-    asgi_client: httpx.Client,
-    settings: Settings,
-    monkeypatch: pytest.MonkeyPatch,
-):
-    refreshed = anyio.Event()
-    set_counts = telemetry.set_token_state_counts_metric
-
-    def record_counts(counts: dict[str, int]) -> None:
-        set_counts(counts)
-        refreshed.set()
-
-    monkeypatch.setattr(telemetry, "set_token_state_counts_metric", record_counts)
-    refresher = TokenStateRefresher(settings.database)
-    with anyio.fail_after(5):
-        async with anyio.create_task_group() as group:
-            await refresher.start(group)
-            await refreshed.wait()
-
-            db.insert(PRESENT_CLIENT_ID, ENCRYPTED_TOKEN, settings.database)
-            refreshed = anyio.Event()
-            await refresher.request()
-            await refreshed.wait()
-            assert (
-                b'oauth_token_records{state="present"} 1.0'
-                in asgi_client.get("/metrics").content
-            )
-
-            db.update(PRESENT_CLIENT_ID, None, settings.database)
-            assert db.update(MISSING_CLIENT_ID, None, settings.database) == 0
-            refreshed = anyio.Event()
-            await refresher.request()
-            await refreshed.wait()
-
-    response = asgi_client.get("/metrics")
-    assert b'oauth_token_records{state="present"} 0.0' in response.content
-    assert b'oauth_token_records{state="revoked"} 1.0' in response.content
-
-
-def test_metrics_token_endpoint_requests_background_refresh(
+def test_metrics_scrape_reflects_token_revocation(
     asgi_client: httpx.Client,
     asgi_post: PostClient,
     refresh_token: TokenTuple,
     settings: Settings,
     upstream_server: OAuthServer,
-    monkeypatch: pytest.MonkeyPatch,
 ):
-    requested = 0
-
-    async def request(self: TokenStateRefresher) -> None:
-        nonlocal requested
-        requested += 1
-
-    monkeypatch.setattr(TokenStateRefresher, "request", request)
     upstream_server.expect("/token").respond({"error": "invalid_grant"})
 
     response = asgi_post(
@@ -231,23 +176,27 @@ def test_metrics_token_endpoint_requests_background_refresh(
     )
     assert response.status == 400
     assert db.lookup(refresh_token.client_id, settings.database).encrypted_token is None
-    assert requested == 1
+    assert (
+        b'oauth_token_records{state="revoked"} 1.0'
+        in asgi_client.get("/metrics").content
+    )
 
 
-def test_metrics_callback_requests_background_refresh(
+def test_metrics_counts_only_on_scrape(
     asgi_client: httpx.Client,
     asgi_state: str,
-    settings: Settings,
     upstream_server: OAuthServer,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    requested = 0
+    counts = db.token_state_counts
+    calls = 0
 
-    async def request(self: TokenStateRefresher) -> None:
-        nonlocal requested
-        requested += 1
+    def count(database: DatabaseSettings) -> dict[str, int]:
+        nonlocal calls
+        calls += 1
+        return counts(database)
 
-    monkeypatch.setattr(TokenStateRefresher, "request", request)
+    monkeypatch.setattr(db, "token_state_counts", count)
     upstream_server.expect("/token").respond(
         {"access_token": "new-access", "token_type": "Bearer"}
     )
@@ -257,42 +206,12 @@ def test_metrics_callback_requests_background_refresh(
     )
 
     assert response.status_code == 200
-    assert db.token_state_counts(settings.database) == {"present": 1, "revoked": 0}
-    assert requested == 1
-
-
-@pytest.mark.anyio
-async def test_asgi_shutdown_stops_background_refresh(
-    settings: Settings,
-    metrics_database: sqlite3.Connection,
-    monkeypatch: pytest.MonkeyPatch,
-    scripted_oauth: ScriptedOAuth,
-):
-    _ = metrics_database
-    started = anyio.Event()
-    stopped = anyio.Event()
-    start_calls = 0
-
-    async def refresh() -> None:
-        started.set()
-        try:
-            await anyio.sleep_forever()
-        finally:
-            stopped.set()
-
-    async def start(self: TokenStateRefresher, group: anyio.abc.TaskGroup) -> None:
-        nonlocal start_calls
-        start_calls += 1
-        group.start_soon(refresh)
-
-    monkeypatch.setattr(TokenStateRefresher, "start", start)
-    app = create_app(settings, fetch=scripted_oauth.fetch, initialize_runtime=False)
-    assert start_calls == 0
-    with anyio.fail_after(5):
-        async with app.router.lifespan_context(app):
-            await started.wait()
-            assert start_calls == 1
-        assert stopped.is_set()
+    assert calls == 0
+    assert (
+        b'oauth_token_records{state="present"} 1.0'
+        in asgi_client.get("/metrics").content
+    )
+    assert calls == 1
 
 
 def test_metrics_exposes_workaround_counter(

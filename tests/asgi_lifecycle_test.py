@@ -2,9 +2,7 @@ import pytest
 
 from oauthclientbridge import db, oauth
 from oauthclientbridge.asgi import create_app
-from oauthclientbridge.asgi_context import TokenStateRefresher
 from oauthclientbridge.settings import Settings
-from tests.oauth_server import OAuthServer
 
 
 def test_asgi_factory_loads_settings_from_environment(
@@ -28,27 +26,6 @@ async def test_asgi_lifespan_requires_initialized_database(settings: Settings) -
     with pytest.raises(RuntimeError, match="Database must be initialized"):
         async with app.router.lifespan_context(app):
             pass
-
-
-@pytest.mark.anyio
-async def test_asgi_lifespan_starts_token_state_refresh(
-    settings: Settings,
-    monkeypatch: pytest.MonkeyPatch,
-    oauth_server: OAuthServer,
-) -> None:
-    settings.oauth.token_uri = oauth_server.url_for("/token")
-    started = False
-
-    async def start(self: TokenStateRefresher, task_spawner: object) -> None:
-        nonlocal started
-        started = True
-
-    monkeypatch.setattr(db, "is_initialized", lambda _: True)
-    monkeypatch.setattr(TokenStateRefresher, "start", start)
-    app = create_app(settings, initialize_runtime=False)
-
-    async with app.router.lifespan_context(app):
-        assert started is True
 
 
 @pytest.mark.anyio

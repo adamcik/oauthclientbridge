@@ -6,7 +6,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import BaseRoute, Route
 
-from oauthclientbridge import bridge, endpoint_execution, telemetry, types
+from oauthclientbridge import bridge, db, endpoint_execution, telemetry, types
 from oauthclientbridge.asgi_context import AppContext
 
 _SESSION_KEY = "oauthclientbridge"
@@ -38,7 +38,6 @@ async def callback(request: Request) -> Response:
         session=_session(request),
     )
     structlog.contextvars.bind_contextvars(**result.log_context)
-    await context.token_state_refresher.request()
     return _response(request, result.response)
 
 
@@ -57,11 +56,10 @@ async def token(request: Request) -> Response:
         user_agent=request.headers.get("User-Agent", ""),
     )
     structlog.contextvars.bind_contextvars(**result.log_context)
-    await context.token_state_refresher.request()
     return _response(request, result.response)
 
 
-async def metrics(request: Request) -> Response:
+def metrics(request: Request) -> Response:
     settings = _context(request).settings
     if not settings.metrics_enabled:
         return Response(status_code=404)
@@ -74,6 +72,9 @@ async def metrics(request: Request) -> Response:
             return Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})
 
     try:
+        telemetry.set_token_state_counts_metric(
+            db.token_state_counts(settings.database)
+        )
         return Response(
             telemetry.export_metrics(settings.prometheus),
             media_type="text/plain; version=0.0.4",

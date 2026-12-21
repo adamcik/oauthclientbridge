@@ -5,7 +5,7 @@ from starlette.applications import Starlette
 from starlette.middleware.sessions import SessionMiddleware
 
 from oauthclientbridge import bridge, db, oauth, observer, startup, telemetry
-from oauthclientbridge.asgi_context import AppContext, TokenStateRefresher
+from oauthclientbridge.asgi_context import AppContext
 from oauthclientbridge.proxy import ForwardedHeadersMiddleware
 from oauthclientbridge.routes import fallback, routes
 from oauthclientbridge.settings import Settings
@@ -43,7 +43,6 @@ def _create_app(
     if settings.session_secret is None:
         raise ValueError("BRIDGE_SESSION_SECRET must be set for the ASGI adapter")
 
-    token_state_refresher = TokenStateRefresher(settings.database)
     client: oauth.HttpxUpstreamClient | None = None
     if fetch is None:
         client = oauth.create_httpx_upstream_client(
@@ -66,7 +65,6 @@ def _create_app(
             if client is not None:
                 await client.start()
             async with create_task_group() as group:
-                await token_state_refresher.start(group)
                 telemetry.start_asyncio_monitor(group, "main")
                 try:
                     yield
@@ -84,7 +82,6 @@ def _create_app(
     app.state.context = AppContext(
         settings=settings,
         oauth_bridge=oauth_bridge,
-        token_state_refresher=token_state_refresher,
         fallback_observer=fallback_observer,
         outcome_observer=outcome_observer,
     )
