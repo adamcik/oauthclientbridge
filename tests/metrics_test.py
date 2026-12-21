@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
 
+import freezegun
 import httpx
 import pytest
 from prometheus_client import parser
@@ -142,15 +143,40 @@ def test_metrics_uses_max_aggregation_for_build_info():
 def test_metrics_exposes_token_state_counts(
     asgi_client: httpx.Client, settings: Settings
 ):
-    db.insert(PRESENT_CLIENT_ID, ENCRYPTED_TOKEN, settings.database)
-    db.insert(REVOKED_CLIENT_ID, ENCRYPTED_TOKEN, settings.database)
-    db.update(REVOKED_CLIENT_ID, None, settings.database)
+    with freezegun.freeze_time("2020-01-01"):
+        db.insert(PRESENT_CLIENT_ID, ENCRYPTED_TOKEN, settings.database)
+        db.insert(REVOKED_CLIENT_ID, ENCRYPTED_TOKEN, settings.database)
+        db.update(REVOKED_CLIENT_ID, None, settings.database)
 
     resp = asgi_client.get("/metrics")
 
     assert resp.status_code == 200
     assert b'oauth_token_records{state="present"} 1.0' in resp.content
     assert b'oauth_token_records{state="revoked"} 1.0' in resp.content
+    assert b"oauth_grants_issued 2.0" in resp.content
+    assert b"oauth_grant_invalidations_observed 1.0" in resp.content
+
+    with freezegun.freeze_time("2021-01-01"):
+        assert (
+            db.archive_grants(
+                settings.database, lifetime_days=180, grace_days=30, apply=True
+            )
+            == 2
+        )
+    archived = asgi_client.get("/metrics").content
+    assert b"oauth_grants_issued 2.0" in archived
+    assert b'oauth_token_records{state="present"} 0.0' in archived
+    assert b'oauth_token_records{state="revoked"} 0.0' in archived
+    assert b"oauth_grant_invalidations_observed 1.0" in archived
+
+
+def test_metrics_include_undated_archive(
+    asgi_client: httpx.Client, metrics_database: sqlite3.Connection
+):
+    metrics_database.execute("INSERT INTO grant_stats VALUES (NULL, 6, 2)")
+    metrics = asgi_client.get("/metrics").content
+    assert b"oauth_grants_issued 6.0" in metrics
+    assert b"oauth_grant_invalidations_observed 2.0" in metrics
 
 
 def test_metrics_uses_mostrecent_aggregation_for_token_state_counts():

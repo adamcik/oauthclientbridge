@@ -402,7 +402,7 @@ def update(
 
 
 def token_state_counts(database: DatabaseSettings) -> dict[str, int]:
-    """Count stored token records by coarse database state."""
+    """Read retained and archived grants from one SQLite snapshot."""
 
     with _connect(database) as connection:
         return _token_state_counts(
@@ -416,9 +416,11 @@ def _token_state_counts(
     *,
     database_name: str,
 ) -> dict[str, int]:
+    archive = None
     try:
         with cursor(
             name=types.DatabaseOperation.COUNT_TOKEN_STATES,
+            transaction=True,
             connection=connection,
             database_name=database_name,
         ) as c:
@@ -431,11 +433,19 @@ def _token_state_counts(
                 """
             )
             row = c.fetchone()
+            if _has_archive(c):
+                c.execute(
+                    "SELECT SUM(grants_issued), SUM(invalidations_observed) FROM grant_stats"
+                )
+                archive = c.fetchone()
     except sqlite3.OperationalError as e:
         if str(e) != "no such table: tokens":
             raise
         row = None
 
-    present = int(row[0] or 0) if row is not None else 0
-    revoked = int(row[1] or 0) if row is not None else 0
-    return {"present": present, "revoked": revoked}
+    return {
+        "present": int(row[0] or 0) if row else 0,
+        "revoked": int(row[1] or 0) if row else 0,
+        "archived": int(archive[0] or 0) if archive else 0,
+        "archived_invalidations": int(archive[1] or 0) if archive else 0,
+    }

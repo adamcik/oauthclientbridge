@@ -154,6 +154,8 @@ def test_token_state_counts_uses_explicit_database_outside_flask(
     assert db.token_state_counts(DatabaseSettings(database=str(database_path))) == {
         "present": 1,
         "revoked": 1,
+        "archived": 0,
+        "archived_invalidations": 0,
     }
 
 
