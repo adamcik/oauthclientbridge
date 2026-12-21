@@ -1,4 +1,5 @@
 import sqlite3
+import threading
 import uuid
 from collections.abc import Generator
 from dataclasses import dataclass
@@ -148,6 +149,7 @@ def test_metrics_exposes_token_state_counts(
         db.insert(REVOKED_CLIENT_ID, ENCRYPTED_TOKEN, settings.database)
         db.update(REVOKED_CLIENT_ID, None, settings.database)
 
+    telemetry.set_token_state_counts_metric(db.token_state_counts(settings.database))
     resp = asgi_client.get("/metrics")
 
     assert resp.status_code == 200
@@ -163,6 +165,7 @@ def test_metrics_exposes_token_state_counts(
             )
             == 2
         )
+    telemetry.set_token_state_counts_metric(db.token_state_counts(settings.database))
     archived = asgi_client.get("/metrics").content
     assert b"oauth_grants_issued 2.0" in archived
     assert b'oauth_token_records{state="present"} 0.0' in archived
@@ -171,9 +174,10 @@ def test_metrics_exposes_token_state_counts(
 
 
 def test_metrics_include_undated_archive(
-    asgi_client: httpx.Client, metrics_database: sqlite3.Connection
+    asgi_client: httpx.Client, metrics_database: sqlite3.Connection, settings: Settings
 ):
     metrics_database.execute("INSERT INTO grant_stats VALUES (NULL, 6, 2)")
+    telemetry.set_token_state_counts_metric(db.token_state_counts(settings.database))
     metrics = asgi_client.get("/metrics").content
     assert b"oauth_grants_issued 6.0" in metrics
     assert b"oauth_grant_invalidations_observed 2.0" in metrics
@@ -181,6 +185,32 @@ def test_metrics_include_undated_archive(
 
 def test_metrics_uses_mostrecent_aggregation_for_token_state_counts():
     assert stats.TokenStateGauge._multiprocess_mode == "mostrecent"  # pyright: ignore[reportPrivateUsage] # Direct implementation test.
+
+
+def test_metrics_scrape_during_slow_count(
+    settings: Settings,
+    metrics_database: sqlite3.Connection,
+    upstream_fetch: oauth.UpstreamFetcher,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    started = threading.Event()
+    release = threading.Event()
+    original = db.token_state_counts
+
+    def slow_count(database: DatabaseSettings) -> dict[str, int]:
+        started.set()
+        if not release.wait(5):
+            raise TimeoutError
+        return original(database)
+
+    monkeypatch.setattr(db, "token_state_counts", slow_count)
+    app = create_app(settings, fetch=upstream_fetch, initialize_runtime=False)
+    with TestClient(app) as client:
+        try:
+            assert started.wait(5)
+            assert client.get("/metrics").status_code == 200
+        finally:
+            release.set()
 
 
 def test_metrics_scrape_reflects_token_revocation(
@@ -202,13 +232,14 @@ def test_metrics_scrape_reflects_token_revocation(
     )
     assert response.status == 400
     assert db.lookup(refresh_token.client_id, settings.database).encrypted_token is None
+    telemetry.set_token_state_counts_metric(db.token_state_counts(settings.database))
     assert (
         b'oauth_token_records{state="revoked"} 1.0'
         in asgi_client.get("/metrics").content
     )
 
 
-def test_metrics_counts_only_on_scrape(
+def test_metrics_and_callback_do_not_count_tokens(
     asgi_client: httpx.Client,
     asgi_state: str,
     upstream_server: OAuthServer,
@@ -233,11 +264,8 @@ def test_metrics_counts_only_on_scrape(
 
     assert response.status_code == 200
     assert calls == 0
-    assert (
-        b'oauth_token_records{state="present"} 1.0'
-        in asgi_client.get("/metrics").content
-    )
-    assert calls == 1
+    assert asgi_client.get("/metrics").status_code == 200
+    assert calls == 0
 
 
 def test_metrics_exposes_workaround_counter(
