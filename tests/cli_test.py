@@ -3,9 +3,11 @@ import sqlite3
 import subprocess
 import sys
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
+import freezegun
 import pytest
 import uvicorn
 from typer.testing import CliRunner
@@ -178,17 +180,149 @@ def test_upgradedb_preserves_tokens_and_can_run_again(tmp_path: Path) -> None:
             "INSERT INTO tokens VALUES ('client', X'746F6B656E');"
         )
 
+    blocked = CliRunner().invoke(
+        cli.app, ["archivedb", "--apply"], env={"DB_DATABASE": str(database)}
+    )
+    assert blocked.exit_code == 1
+    assert "upgradedb" in blocked.output
+
     for _ in range(2):
         result = CliRunner().invoke(
             cli.app, ["upgradedb"], env={"DB_DATABASE": str(database)}
         )
         assert result.exit_code == 0, result.output
 
+    archived = CliRunner().invoke(
+        cli.app, ["archivedb", "--apply"], env={"DB_DATABASE": str(database)}
+    )
+    assert archived.exit_code == 0, archived.output
+    assert "Archived 0" in archived.output
+
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT * FROM grant_stats").fetchall() == []
         assert connection.execute("SELECT * FROM tokens").fetchall() == [
             ("client", b"token", None, None)
         ]
+
+
+def test_legacy_archive_waits_for_grace_and_preserves_dated_rows(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "sqlite.db"
+    env = {"DB_DATABASE": str(database)}
+    runner = CliRunner()
+    assert runner.invoke(cli.app, ["initdb"], env=env).exit_code == 0
+    with sqlite3.connect(database) as connection:
+        connection.executescript("""
+            INSERT INTO tokens VALUES ('dated', 'token', 1, 1);
+            INSERT INTO tokens VALUES ('legacy', 'token', NULL, NULL);
+            INSERT INTO tokens VALUES ('revoked', NULL, NULL, 42);
+            INSERT INTO tokens VALUES ('unknown', NULL, NULL, NULL);
+        """)
+    args = ["archivedb", "--legacy-only"]
+    missing = runner.invoke(
+        cli.app, [*args, "--apply"], env={**env, "DB_LEGACY_BEFORE": None}
+    )
+    assert missing.exit_code == 2
+    assert "DB_LEGACY_BEFORE" in missing.output
+    env["DB_LEGACY_BEFORE"] = "2026-07-11"
+    with freezegun.freeze_time("2027-02-05 23:59:59"):
+        assert (
+            "Archived 0" in runner.invoke(cli.app, [*args, "--apply"], env=env).output
+        )
+    with freezegun.freeze_time("2027-02-06"):
+        override = {**env, "DB_LEGACY_BEFORE": "2026-07-12"}
+        assert (
+            "Would archive 0 undated"
+            in runner.invoke(cli.app, args, env=override).output
+        )
+        assert (
+            "Would archive 3"
+            in runner.invoke(
+                cli.app, ["archivedb", "--legacy-before", "2026-07-11"], env=override
+            ).output
+        )
+        assert (
+            "Archived 3" in runner.invoke(cli.app, [*args, "--apply"], env=env).output
+        )
+        assert (
+            "Archived 0" in runner.invoke(cli.app, [*args, "--apply"], env=env).output
+        )
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT client_id FROM tokens").fetchall() == [
+            ("dated",)
+        ]
+        assert connection.execute(
+            "SELECT * FROM grant_stats ORDER BY day"
+        ).fetchall() == [(None, 3, 1), ("1970-01-01", 0, 1)]
+
+
+def test_archivedb_rolls_up_partial_days_once(tmp_path: Path) -> None:
+    database = tmp_path / "sqlite.db"
+    env = {"DB_DATABASE": str(database)}
+    runner = CliRunner()
+    assert runner.invoke(cli.app, ["initdb"], env=env).exit_code == 0
+    issued = datetime(2025, 1, 1, 12, tzinfo=UTC)
+    start = int(issued.timestamp())
+    expiry = start + 180 * 86400
+    with sqlite3.connect(database) as connection:
+        connection.executemany(
+            "INSERT INTO tokens VALUES (?, ?, ?, ?)",
+            [
+                ("early", None, start, expiry - 1),
+                ("expired", None, start, expiry),
+                ("rotated", "token", start, expiry - 1),
+                ("later", "token", start + 1, start + 1),
+                ("legacy", "token", None, None),
+            ],
+        )
+
+    with freezegun.freeze_time(issued + timedelta(days=210)):
+        preview = runner.invoke(cli.app, ["archivedb"], env=env)
+        assert "Would archive 3" in preview.output
+        result = runner.invoke(cli.app, ["archivedb", "--apply"], env=env)
+        assert "Archived 3" in result.output
+        repeat = runner.invoke(cli.app, ["archivedb", "--apply"], env=env)
+        assert "Archived 0" in repeat.output
+        later = runner.invoke(
+            cli.app, ["archivedb", "--apply", "--grace-days", "29"], env=env
+        )
+        assert "Archived 1" in later.output
+
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT client_id FROM tokens").fetchall() == [
+            ("legacy",)
+        ]
+        assert connection.execute(
+            "SELECT * FROM grant_stats ORDER BY day"
+        ).fetchall() == [
+            ("2025-01-01", 4, 0),
+            ("2025-06-30", 0, 2),
+        ]
+
+
+def test_archivedb_rolls_back_counts_if_deletion_fails(tmp_path: Path) -> None:
+    database = tmp_path / "sqlite.db"
+    env = {"DB_DATABASE": str(database)}
+    runner = CliRunner()
+    assert runner.invoke(cli.app, ["initdb"], env=env).exit_code == 0
+    with sqlite3.connect(database) as connection:
+        connection.executescript("""
+            INSERT INTO tokens VALUES ('old', 'token', 1, 1);
+            CREATE TRIGGER block BEFORE DELETE ON tokens BEGIN
+                SELECT RAISE(ABORT, 'blocked');
+            END;
+        """)
+    result = runner.invoke(cli.app, ["archivedb", "--apply"], env=env)
+    assert isinstance(result.exception, sqlite3.IntegrityError)
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT token FROM tokens").fetchone() == ("token",)
+        connection.execute("DROP TRIGGER block")
+    assert runner.invoke(cli.app, ["archivedb", "--apply"], env=env).exit_code == 0
+    with sqlite3.connect(database) as connection:
+        assert connection.execute(
+            "SELECT grants_issued FROM grant_stats"
+        ).fetchone() == (1,)
 
 
 def test_cleandb_reclaims_space_without_removing_tokens(tmp_path: Path) -> None:

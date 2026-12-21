@@ -4,7 +4,7 @@ import time
 import uuid
 from collections.abc import Generator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from importlib import resources
 
 from opentelemetry import metrics, trace
@@ -141,6 +141,87 @@ def _bytes_text_factory(value: bytes) -> bytes:
 def vacuum(database: DatabaseSettings) -> None:
     with _connect(database) as c:
         c.execute("VACUUM")
+
+
+class ArchiveSchemaRequired(Exception):
+    """The database needs upgrading before grants can be archived."""
+
+
+def _has_archive(c: sqlite3.Cursor) -> bool:
+    c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='grant_stats'")
+    return c.fetchone() is not None
+
+
+def archive_grants(
+    database: DatabaseSettings,
+    *,
+    lifetime_days: int,
+    grace_days: int,
+    apply: bool,
+    legacy_before: date | None = None,
+) -> int:
+    """Count eligible grants or atomically replace them with UTC daily totals.
+
+    Count issuance and invalidation on their own dates. A legacy grant can
+    have a known invalidation date even when its issue date is unknown.
+    """
+    if lifetime_days < 1 or grace_days < 0:
+        raise ValueError("Expected positive lifetime and nonnegative grace period")
+    cutoff = int(time_utils.utcnow().timestamp()) - (lifetime_days + grace_days) * 86400
+    with (
+        _connect(database) as connection,
+        cursor(
+            name=types.DatabaseOperation.ARCHIVE_GRANTS,
+            transaction=apply,
+            connection=connection,
+            database_name=database.database,
+        ) as c,
+    ):
+        if not _has_archive(c):
+            raise ArchiveSchemaRequired
+        if legacy_before is not None:
+            # Enforcement did not reset grant age. Only an upper bound on the
+            # original authorization date can establish eligibility for all rows.
+            bound = datetime.combine(legacy_before, datetime.min.time(), UTC)
+            if bound.timestamp() > cutoff:
+                return 0
+        # A NULL cutoff selects only undated grants; a date selects only dated ones.
+        params = {"cutoff": cutoff if legacy_before is None else None}
+        if not apply:
+            c.execute(
+                "SELECT COUNT(*) FROM tokens WHERE created_at <= :cutoff OR created_at IS :cutoff",
+                params,
+            )
+            return int(c.fetchone()[0])
+
+        c.execute(
+            """
+            INSERT INTO grant_stats (day, grants_issued)
+            SELECT date(created_at, 'unixepoch'), COUNT(*)
+            FROM tokens WHERE created_at <= :cutoff OR created_at IS :cutoff
+            GROUP BY 1
+            ON CONFLICT DO UPDATE SET
+                grants_issued = grants_issued + excluded.grants_issued
+            """,
+            params,
+        )
+        c.execute(
+            """
+            INSERT INTO grant_stats (day, invalidations_observed)
+            SELECT date(last_updated_at, 'unixepoch'), COUNT(*)
+            FROM tokens WHERE (created_at <= :cutoff OR created_at IS :cutoff)
+                AND token IS NULL
+            GROUP BY 1
+            ON CONFLICT DO UPDATE SET
+                invalidations_observed = invalidations_observed + excluded.invalidations_observed
+            """,
+            params,
+        )
+        c.execute(
+            "DELETE FROM tokens WHERE created_at <= :cutoff OR created_at IS :cutoff",
+            params,
+        )
+        return c.rowcount
 
 
 @contextlib.contextmanager

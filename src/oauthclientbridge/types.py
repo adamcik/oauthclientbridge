@@ -28,6 +28,7 @@ class DatabaseOperation(StrEnum):
     LOOKUP_TOKEN = "lookup_token"
     UPDATE_TOKEN = "update_token"
     COUNT_TOKEN_STATES = "count_token_states"
+    ARCHIVE_GRANTS = "archive_grants"
 
 
 class DatabaseError(StrEnum):

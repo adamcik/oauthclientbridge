@@ -2,6 +2,7 @@ import logging
 import os
 import sys
 from collections.abc import Callable
+from datetime import date
 from enum import IntEnum, StrEnum
 from http import HTTPStatus
 from importlib.metadata import PackageNotFoundError, metadata, version
@@ -225,6 +226,9 @@ class DatabaseSettings(_CredentialSettings):
 
     database: str = "./sqlite.db"
     """SQLite3 database to store tokens information in."""
+
+    legacy_before: date | None = None
+    """Exclusive UTC date by which this deployment recorded all grant issue dates."""
 
     timeout: float = 5
     """SQlite3 database timeout to use at "connection" time."""
