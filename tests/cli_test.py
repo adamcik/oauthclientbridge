@@ -185,6 +185,7 @@ def test_upgradedb_preserves_tokens_and_can_run_again(tmp_path: Path) -> None:
         assert result.exit_code == 0, result.output
 
     with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT * FROM grant_stats").fetchall() == []
         assert connection.execute("SELECT * FROM tokens").fetchall() == [
             ("client", b"token", None, None)
         ]

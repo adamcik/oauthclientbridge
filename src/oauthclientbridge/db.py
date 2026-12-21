@@ -58,10 +58,15 @@ class TokenRecord:
     last_updated_at: datetime | None
 
 
-def initialize(database: DatabaseSettings) -> None:
+def _create_tables(connection: sqlite3.Connection) -> None:
     schema = resources.files("oauthclientbridge").joinpath("schema.sql").read_text()
+    connection.executescript(schema)
+
+
+def initialize(database: DatabaseSettings) -> None:
     with _connect(database) as c:
-        c.executescript(schema)
+        c.execute("PRAGMA journal_mode=WAL")
+        _create_tables(c)
 
 
 def upgrade(database: DatabaseSettings) -> None:
@@ -74,6 +79,7 @@ def upgrade(database: DatabaseSettings) -> None:
             c.execute("ALTER TABLE tokens ADD COLUMN created_at INTEGER")
         if "last_updated_at" not in columns:
             c.execute("ALTER TABLE tokens ADD COLUMN last_updated_at INTEGER")
+        _create_tables(c)
 
 
 def is_initialized(database: DatabaseSettings) -> bool:
