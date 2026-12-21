@@ -379,7 +379,7 @@ def update(
     token: types.EncryptedToken | None,
     database: DatabaseSettings,
 ) -> int:
-    """Update a client_id with a new encrypted token."""
+    """Rotate or clear a token. Late responses must not undo or redate invalidation."""
 
     now = time_utils.utcnow()
     with (
@@ -392,7 +392,8 @@ def update(
         ) as c,
     ):
         c.execute(
-            "UPDATE tokens SET token = ?, last_updated_at = ? WHERE client_id = ?",
+            "UPDATE tokens SET token = ?, last_updated_at = ? "
+            "WHERE client_id = ? AND token IS NOT NULL",
             (_prepare_token(token), _prepare_timestamp(now), str(client_id)),
         )
         trace.get_current_span().add_event("Update result", {"rows": c.rowcount})
