@@ -1,9 +1,10 @@
 import sys
-from datetime import date
+from datetime import timedelta
 from typing import Annotated
 
 import typer
 import uvicorn
+from pydantic import ValidationError
 from typer import (
     Option,  # pyright: ignore[reportUnknownVariableType] # Typer's Click ParamType annotation lacks a type argument.
 )
@@ -132,11 +133,18 @@ def archivedb(
     no creation timestamp are retained unless --legacy-only or --legacy-before
     is set. Either selects only undated grants.
     """
-    database = settings.DatabaseSettings()
+    try:
+        database = settings.DatabaseSettings()
+    except ValidationError as exc:
+        if any(error["loc"] == ("legacy_before",) for error in exc.errors()):
+            raise typer.BadParameter(
+                "Expected YYYY-MM-DD", param_hint="DB_LEGACY_BEFORE"
+            ) from exc
+        raise
     bound = database.legacy_before if legacy_only else None
     if legacy_before is not None:
         try:
-            bound = date.fromisoformat(legacy_before)
+            bound = settings.parse_legacy_before(legacy_before)
         except ValueError as exc:
             raise typer.BadParameter(
                 "Expected YYYY-MM-DD", param_hint="--legacy-before"
@@ -146,6 +154,11 @@ def archivedb(
             "Set DB_LEGACY_BEFORE or supply --legacy-before YYYY-MM-DD.",
             param_hint="--legacy-only",
         )
+    if bound is not None:
+        eligible = bound + timedelta(days=lifetime_days + grace_days)
+        typer.echo(
+            f"Undated grants issued before {bound} UTC are eligible on {eligible} UTC."
+        )
     try:
         count = db.archive_grants(
             database,
@@ -154,14 +167,15 @@ def archivedb(
             legacy_before=bound,
             apply=apply,
         )
+    except db.LegacyRetentionPending as exc:
+        typer.echo(f"Retaining {exc.count} undated grants until then.")
+        return
     except db.ArchiveSchemaRequired as exc:
         typer.echo("Run oauthclientbridge upgradedb before archiving.", err=True)
         raise typer.Exit(1) from exc
     action = "Archived" if apply else "Would archive"
     if bound is not None:
-        typer.echo(
-            f"{action} {count} undated grants issued before {bound} plus {lifetime_days + grace_days} days of retention"
-        )
+        typer.echo(f"{action} {count} undated grants")
         return
     typer.echo(
         f"{action} {count} grants aged at least {lifetime_days + grace_days} days"

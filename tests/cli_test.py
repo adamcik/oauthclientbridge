@@ -220,6 +220,11 @@ def test_legacy_archive_waits_for_grace_and_preserves_dated_rows(
             INSERT INTO tokens VALUES ('unknown', NULL, NULL, NULL);
         """)
     args = ["archivedb", "--legacy-only"]
+    unsafe = runner.invoke(
+        cli.app, [*args, "--apply"], env={**env, "DB_LEGACY_BEFORE": "0"}
+    )
+    assert unsafe.exit_code == 2
+    assert "YYYY-MM-DD" in unsafe.output
     missing = runner.invoke(
         cli.app, [*args, "--apply"], env={**env, "DB_LEGACY_BEFORE": None}
     )
@@ -227,13 +232,15 @@ def test_legacy_archive_waits_for_grace_and_preserves_dated_rows(
     assert "DB_LEGACY_BEFORE" in missing.output
     env["DB_LEGACY_BEFORE"] = "2026-07-11"
     with freezegun.freeze_time("2027-02-05 23:59:59"):
-        assert (
-            "Archived 0" in runner.invoke(cli.app, [*args, "--apply"], env=env).output
-        )
+        blocked = runner.invoke(cli.app, [*args, "--apply"], env=env)
+        assert blocked.exit_code == 0
+        assert "3 undated grants" in blocked.output
+        assert "2026-07-11" in blocked.output
+        assert "eligible on 2027-02-06 UTC" in blocked.output
     with freezegun.freeze_time("2027-02-06"):
         override = {**env, "DB_LEGACY_BEFORE": "2026-07-12"}
         assert (
-            "Would archive 0 undated"
+            "Retaining 3 undated grants"
             in runner.invoke(cli.app, args, env=override).output
         )
         assert (

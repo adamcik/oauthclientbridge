@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Literal, Self, cast
 
 import httpx
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -221,6 +221,14 @@ class FetchSettings(_CredentialSettings):
         return self
 
 
+def parse_legacy_before(value: str) -> date:
+    """Reject timestamp coercion: a numeric zero would permit immediate deletion."""
+    bound = date.fromisoformat(value)
+    if bound.isoformat() != value:
+        raise ValueError("Expected YYYY-MM-DD")
+    return bound
+
+
 class DatabaseSettings(_CredentialSettings):
     model_config = SettingsConfigDict(env_prefix="DB_")
 
@@ -238,6 +246,15 @@ class DatabaseSettings(_CredentialSettings):
     )
     """ SQlite3 database PRAGMAs to run at connection time for database.
     Note, this is JSON formatted in the ENV."""
+
+    @field_validator("legacy_before", mode="before")
+    @classmethod
+    def validate_legacy_before(cls, value: object) -> date | None:
+        if value is None or isinstance(value, date):
+            return value
+        if isinstance(value, str):
+            return parse_legacy_before(value)
+        raise ValueError("Expected YYYY-MM-DD")
 
 
 class SentrySettings(_CredentialSettings):

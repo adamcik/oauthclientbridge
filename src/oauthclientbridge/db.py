@@ -147,6 +147,12 @@ class ArchiveSchemaRequired(Exception):
     """The database needs upgrading before grants can be archived."""
 
 
+class LegacyRetentionPending(Exception):
+    def __init__(self, count: int) -> None:
+        super().__init__(count)
+        self.count = count
+
+
 def _has_archive(c: sqlite3.Cursor) -> bool:
     c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='grant_stats'")
     return c.fetchone() is not None
@@ -184,7 +190,8 @@ def archive_grants(
             # original authorization date can establish eligibility for all rows.
             bound = datetime.combine(legacy_before, datetime.min.time(), UTC)
             if bound.timestamp() > cutoff:
-                return 0
+                c.execute("SELECT COUNT(*) FROM tokens WHERE created_at IS NULL")
+                raise LegacyRetentionPending(int(c.fetchone()[0]))
         # A NULL cutoff selects only undated grants; a date selects only dated ones.
         params = {"cutoff": cutoff if legacy_before is None else None}
         if not apply:
