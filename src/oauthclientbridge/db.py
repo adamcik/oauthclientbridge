@@ -187,6 +187,7 @@ def archive_grants(
         cursor(
             name=types.DatabaseOperation.ARCHIVE_GRANTS,
             transaction=True,
+            immediate=apply,
             connection=connection,
             database_name=database.database,
         ) as c,
@@ -235,6 +236,7 @@ def cursor(
     connection: sqlite3.Connection,
     database_name: str,
     transaction: bool = False,
+    immediate: bool = False,
 ) -> Generator[sqlite3.Cursor, None, None]:
     """Get SQLite cursor with automatic commit if no exceptions are raised."""
     start_time = time.monotonic()
@@ -256,7 +258,7 @@ def cursor(
                 ):
                     try:
                         if transaction:
-                            c.execute("BEGIN")
+                            c.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
                         yield c
                     except Exception as e:
                         span.record_exception(e)
