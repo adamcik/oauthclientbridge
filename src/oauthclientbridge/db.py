@@ -4,7 +4,7 @@ import time
 import uuid
 from collections.abc import Generator
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from importlib import resources
 
 from opentelemetry import metrics, trace
@@ -147,10 +147,18 @@ class ArchiveSchemaRequired(Exception):
     """The database needs upgrading before grants can be archived."""
 
 
-class LegacyRetentionPending(Exception):
-    def __init__(self, count: int) -> None:
-        super().__init__(count)
-        self.count = count
+@dataclass(frozen=True)
+class ArchiveResult:
+    """One selection, including the undated population before any deletion."""
+
+    count: int
+    cutoff: datetime
+    legacy_count: int
+    legacy_eligible_on: date | None
+    includes_legacy: bool
+
+
+_ELIGIBLE = "(created_at <= :cutoff OR (created_at IS NULL AND :include_legacy))"
 
 
 def _has_archive(c: sqlite3.Cursor) -> bool:
@@ -161,51 +169,44 @@ def _has_archive(c: sqlite3.Cursor) -> bool:
 def archive_grants(
     database: DatabaseSettings,
     *,
-    lifetime_days: int,
-    grace_days: int,
-    apply: bool,
-    legacy_before: date | None = None,
-) -> int:
+    apply: bool = False,
+) -> ArchiveResult:
     """Count eligible grants or atomically replace them with UTC daily totals.
 
     Count issuance and invalidation on their own dates. A legacy grant can
     have a known invalidation date even when its issue date is unknown.
     """
-    if lifetime_days < 1 or grace_days < 0:
-        raise ValueError("Expected positive lifetime and nonnegative grace period")
-    cutoff = int(time_utils.utcnow().timestamp()) - (lifetime_days + grace_days) * 86400
+    retention = timedelta(days=database.lifetime_days + database.grace_days)
+    now = time_utils.utcnow().replace(microsecond=0)
+    cutoff = now - retention
+    eligible_on = database.legacy_before + retention if database.legacy_before else None
+    include_legacy = eligible_on is not None and now.date() >= eligible_on
+    params = {"cutoff": int(cutoff.timestamp()), "include_legacy": include_legacy}
     with (
         _connect(database) as connection,
         cursor(
             name=types.DatabaseOperation.ARCHIVE_GRANTS,
-            transaction=apply,
+            transaction=True,
             connection=connection,
             database_name=database.database,
         ) as c,
     ):
         if not _has_archive(c):
             raise ArchiveSchemaRequired
-        if legacy_before is not None:
-            # Enforcement did not reset grant age. Only an upper bound on the
-            # original authorization date can establish eligibility for all rows.
-            bound = datetime.combine(legacy_before, datetime.min.time(), UTC)
-            if bound.timestamp() > cutoff:
-                c.execute("SELECT COUNT(*) FROM tokens WHERE created_at IS NULL")
-                raise LegacyRetentionPending(int(c.fetchone()[0]))
-        # A NULL cutoff selects only undated grants; a date selects only dated ones.
-        params = {"cutoff": cutoff if legacy_before is None else None}
-        if not apply:
-            c.execute(
-                "SELECT COUNT(*) FROM tokens WHERE created_at <= :cutoff OR created_at IS :cutoff",
-                params,
-            )
-            return int(c.fetchone()[0])
+        c.execute(
+            f"SELECT COUNT(*) FILTER (WHERE {_ELIGIBLE}), COUNT(*) - COUNT(created_at) FROM tokens",
+            params,
+        )
+        count, legacy_count = c.fetchone()
+        result = ArchiveResult(count, cutoff, legacy_count, eligible_on, include_legacy)
+        if not apply or not count:
+            return result
 
         c.execute(
-            """
+            f"""
             INSERT INTO grant_stats (day, grants_issued)
             SELECT date(created_at, 'unixepoch'), COUNT(*)
-            FROM tokens WHERE created_at <= :cutoff OR created_at IS :cutoff
+            FROM tokens WHERE {_ELIGIBLE}
             GROUP BY 1
             ON CONFLICT DO UPDATE SET
                 grants_issued = grants_issued + excluded.grants_issued
@@ -213,22 +214,18 @@ def archive_grants(
             params,
         )
         c.execute(
-            """
+            f"""
             INSERT INTO grant_stats (day, invalidations_observed)
             SELECT date(last_updated_at, 'unixepoch'), COUNT(*)
-            FROM tokens WHERE (created_at <= :cutoff OR created_at IS :cutoff)
-                AND token IS NULL
+            FROM tokens WHERE {_ELIGIBLE} AND token IS NULL
             GROUP BY 1
             ON CONFLICT DO UPDATE SET
                 invalidations_observed = invalidations_observed + excluded.invalidations_observed
             """,
             params,
         )
-        c.execute(
-            "DELETE FROM tokens WHERE created_at <= :cutoff OR created_at IS :cutoff",
-            params,
-        )
-        return c.rowcount
+        c.execute(f"DELETE FROM tokens WHERE {_ELIGIBLE}", params)
+        return result
 
 
 @contextlib.contextmanager

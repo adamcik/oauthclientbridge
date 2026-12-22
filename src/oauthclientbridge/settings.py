@@ -235,8 +235,14 @@ class DatabaseSettings(_CredentialSettings):
     database: str = "./sqlite.db"
     """SQLite3 database to store tokens information in."""
 
+    lifetime_days: int = Field(default=180, ge=1)
+    """Fixed lifetime of a grant from authorization, in days."""
+
+    grace_days: int = Field(default=30, ge=0)
+    """Additional days to retain expired grants before archival."""
+
     legacy_before: date | None = None
-    """Exclusive UTC date by which this deployment recorded all grant issue dates."""
+    """All undated grants must predate this UTC date. Omit to retain them."""
 
     timeout: float = 5
     """SQlite3 database timeout to use at "connection" time."""

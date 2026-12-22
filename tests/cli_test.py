@@ -205,7 +205,7 @@ def test_upgradedb_preserves_tokens_and_can_run_again(tmp_path: Path) -> None:
         ]
 
 
-def test_legacy_archive_waits_for_grace_and_preserves_dated_rows(
+def test_archive_includes_undated_grants_only_after_grace(
     tmp_path: Path,
 ) -> None:
     database = tmp_path / "sqlite.db"
@@ -214,29 +214,30 @@ def test_legacy_archive_waits_for_grace_and_preserves_dated_rows(
     assert runner.invoke(cli.app, ["initdb"], env=env).exit_code == 0
     with sqlite3.connect(database) as connection:
         connection.executescript("""
-            INSERT INTO tokens VALUES ('dated', 'token', 1, 1);
+            INSERT INTO tokens VALUES ('old', 'token', 1, 1);
+            INSERT INTO tokens VALUES ('recent', 'token', unixepoch('2027-01-01'), NULL);
+            INSERT INTO tokens VALUES ('boundary', 'token', unixepoch('2026-07-11'), NULL);
             INSERT INTO tokens VALUES ('legacy', 'token', NULL, NULL);
             INSERT INTO tokens VALUES ('revoked', NULL, NULL, 42);
             INSERT INTO tokens VALUES ('unknown', NULL, NULL, NULL);
         """)
-    args = ["archivedb", "--legacy-only"]
+    args = ["archivedb"]
     unsafe = runner.invoke(
         cli.app, [*args, "--apply"], env={**env, "DB_LEGACY_BEFORE": "0"}
     )
     assert unsafe.exit_code == 2
     assert "YYYY-MM-DD" in unsafe.output
-    missing = runner.invoke(
-        cli.app, [*args, "--apply"], env={**env, "DB_LEGACY_BEFORE": None}
-    )
-    assert missing.exit_code == 2
-    assert "DB_LEGACY_BEFORE" in missing.output
+    missing = runner.invoke(cli.app, args, env={**env, "DB_LEGACY_BEFORE": None})
+    assert missing.exit_code == 0
+    assert "Retaining 3 undated grants" in missing.output
     env["DB_LEGACY_BEFORE"] = "2026-07-11"
     with freezegun.freeze_time("2027-02-05 23:59:59"):
-        blocked = runner.invoke(cli.app, [*args, "--apply"], env=env)
-        assert blocked.exit_code == 0
-        assert "3 undated grants" in blocked.output
-        assert "2026-07-11" in blocked.output
-        assert "eligible on 2027-02-06 UTC" in blocked.output
+        dated_only = runner.invoke(cli.app, [*args, "--apply"], env=env)
+        assert dated_only.exit_code == 0
+        assert "Archived 1" in dated_only.output
+        assert "Retaining 3 undated grants" in dated_only.output
+        assert "2026-07-11" in dated_only.output
+        assert "eligible on 2027-02-06 UTC" in dated_only.output
     with freezegun.freeze_time("2027-02-06"):
         override = {**env, "DB_LEGACY_BEFORE": "2026-07-12"}
         assert (
@@ -244,24 +245,24 @@ def test_legacy_archive_waits_for_grace_and_preserves_dated_rows(
             in runner.invoke(cli.app, args, env=override).output
         )
         assert (
-            "Would archive 3"
+            "Would archive 4"
             in runner.invoke(
                 cli.app, ["archivedb", "--legacy-before", "2026-07-11"], env=override
             ).output
         )
         assert (
-            "Archived 3" in runner.invoke(cli.app, [*args, "--apply"], env=env).output
+            "Archived 4" in runner.invoke(cli.app, [*args, "--apply"], env=env).output
         )
         assert (
             "Archived 0" in runner.invoke(cli.app, [*args, "--apply"], env=env).output
         )
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT client_id FROM tokens").fetchall() == [
-            ("dated",)
+            ("recent",)
         ]
         assert connection.execute(
             "SELECT * FROM grant_stats ORDER BY day"
-        ).fetchall() == [(None, 3, 1), ("1970-01-01", 0, 1)]
+        ).fetchall() == [(None, 3, 1), ("1970-01-01", 1, 1), ("2026-07-11", 1, 0)]
 
 
 def test_archivedb_rolls_up_partial_days_once(tmp_path: Path) -> None:

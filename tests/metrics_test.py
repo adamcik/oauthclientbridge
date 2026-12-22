@@ -159,12 +159,7 @@ def test_metrics_exposes_token_state_counts(
     assert b"oauth_grant_invalidations_observed 1.0" in resp.content
 
     with freezegun.freeze_time("2021-01-01"):
-        assert (
-            db.archive_grants(
-                settings.database, lifetime_days=180, grace_days=30, apply=True
-            )
-            == 2
-        )
+        assert db.archive_grants(settings.database, apply=True).count == 2
     telemetry.set_token_state_counts_metric(db.token_state_counts(settings.database))
     archived = asgi_client.get("/metrics").content
     assert b"oauth_grants_issued 2.0" in archived
