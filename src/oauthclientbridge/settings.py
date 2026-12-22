@@ -2,6 +2,7 @@ import logging
 import os
 import sys
 from collections.abc import Callable
+from datetime import date
 from enum import IntEnum, StrEnum
 from http import HTTPStatus
 from importlib.metadata import PackageNotFoundError, metadata, version
@@ -9,7 +10,7 @@ from pathlib import Path
 from typing import Literal, Self, cast
 
 import httpx
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -220,11 +221,28 @@ class FetchSettings(_CredentialSettings):
         return self
 
 
+def parse_legacy_before(value: str) -> date:
+    """Reject timestamp coercion: a numeric zero would permit immediate deletion."""
+    bound = date.fromisoformat(value)
+    if bound.isoformat() != value:
+        raise ValueError("Expected YYYY-MM-DD")
+    return bound
+
+
 class DatabaseSettings(_CredentialSettings):
     model_config = SettingsConfigDict(env_prefix="DB_")
 
     database: str = "./sqlite.db"
     """SQLite3 database to store tokens information in."""
+
+    lifetime_days: int = Field(default=180, ge=1)
+    """Fixed lifetime of a grant from authorization, in days."""
+
+    grace_days: int = Field(default=30, ge=0)
+    """Additional days to retain expired grants before archival."""
+
+    legacy_before: date | None = None
+    """All undated grants must predate this UTC date. Omit to retain them."""
 
     timeout: float = 5
     """SQlite3 database timeout to use at "connection" time."""
@@ -234,6 +252,15 @@ class DatabaseSettings(_CredentialSettings):
     )
     """ SQlite3 database PRAGMAs to run at connection time for database.
     Note, this is JSON formatted in the ENV."""
+
+    @field_validator("legacy_before", mode="before")
+    @classmethod
+    def validate_legacy_before(cls, value: object) -> date | None:
+        if value is None or isinstance(value, date):
+            return value
+        if isinstance(value, str):
+            return parse_legacy_before(value)
+        raise ValueError("Expected YYYY-MM-DD")
 
 
 class SentrySettings(_CredentialSettings):

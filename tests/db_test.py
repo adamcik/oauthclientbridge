@@ -154,6 +154,8 @@ def test_token_state_counts_uses_explicit_database_outside_flask(
     assert db.token_state_counts(DatabaseSettings(database=str(database_path))) == {
         "present": 1,
         "revoked": 1,
+        "archived": 0,
+        "archived_invalidations": 0,
     }
 
 
@@ -209,8 +211,8 @@ def test_insert(cursor: sqlite3.Cursor, database: DatabaseSettings):
 
 def test_update(cursor: sqlite3.Cursor, database: DatabaseSettings):
     cursor.execute(
-        "INSERT INTO tokens (client_id, last_updated_at) VALUES "
-        "('00000000-0000-0000-0000-000000000001', 1)"
+        "INSERT INTO tokens (client_id, token, last_updated_at) VALUES "
+        "('00000000-0000-0000-0000-000000000001', 'old', 1)"
     )
 
     assert 1 == db.update(CLIENT_ID, ENCRYPTED_TOKEN, database)
@@ -243,8 +245,34 @@ def test_update_none(cursor: sqlite3.Cursor, database: DatabaseSettings):
     assert last_updated_at != 1
 
 
+def test_archive_reserves_writer_before_selection_but_preview_does_not(
+    cursor: sqlite3.Cursor, database: DatabaseSettings
+):
+    database.timeout = 0
+    cursor.execute("BEGIN IMMEDIATE")
+    try:
+        # Even an empty selection must reserve the writer before reading on apply.
+        assert db.archive_grants(database).count == 0
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            db.archive_grants(database, apply=True)
+    finally:
+        cursor.connection.rollback()
+
+
 def test_update_missing(database: DatabaseSettings):
     assert 0 == db.update(CLIENT_ID, ENCRYPTED_TOKEN, database)
+
+
+def test_late_refresh_cannot_replace_invalidation(
+    cursor: sqlite3.Cursor, database: DatabaseSettings
+):
+    cursor.execute("INSERT INTO tokens VALUES (?, NULL, 1, 2)", (str(CLIENT_ID),))
+    assert db.update(CLIENT_ID, ENCRYPTED_TOKEN, database) == 0
+    assert db.update(CLIENT_ID, None, database) == 0
+    assert cursor.execute(
+        "SELECT token, last_updated_at FROM tokens WHERE client_id = ?",
+        (str(CLIENT_ID),),
+    ).fetchone() == (None, 2)
 
 
 def test_upgrade_adds_timestamp_columns_without_dropping_rows(

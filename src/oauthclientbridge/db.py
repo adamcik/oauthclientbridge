@@ -4,7 +4,7 @@ import time
 import uuid
 from collections.abc import Generator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from importlib import resources
 
 from opentelemetry import metrics, trace
@@ -58,10 +58,15 @@ class TokenRecord:
     last_updated_at: datetime | None
 
 
-def initialize(database: DatabaseSettings) -> None:
+def _create_tables(connection: sqlite3.Connection) -> None:
     schema = resources.files("oauthclientbridge").joinpath("schema.sql").read_text()
+    connection.executescript(schema)
+
+
+def initialize(database: DatabaseSettings) -> None:
     with _connect(database) as c:
-        c.executescript(schema)
+        c.execute("PRAGMA journal_mode=WAL")
+        _create_tables(c)
 
 
 def upgrade(database: DatabaseSettings) -> None:
@@ -74,6 +79,7 @@ def upgrade(database: DatabaseSettings) -> None:
             c.execute("ALTER TABLE tokens ADD COLUMN created_at INTEGER")
         if "last_updated_at" not in columns:
             c.execute("ALTER TABLE tokens ADD COLUMN last_updated_at INTEGER")
+        _create_tables(c)
 
 
 def is_initialized(database: DatabaseSettings) -> bool:
@@ -137,6 +143,107 @@ def vacuum(database: DatabaseSettings) -> None:
         c.execute("VACUUM")
 
 
+class ArchiveSchemaRequired(Exception):
+    """The database needs upgrading before grants can be archived."""
+
+
+@dataclass(frozen=True)
+class ArchiveResult:
+    """One batch. When legacy rows are excluded, report up to one batch retained."""
+
+    count: int
+    cutoff: datetime
+    legacy_count: int
+    legacy_eligible_on: date | None
+    includes_legacy: bool
+
+
+MAX_ARCHIVE_BATCH = 1000
+
+
+def _has_archive(c: sqlite3.Cursor) -> bool:
+    c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='grant_stats'")
+    return c.fetchone() is not None
+
+
+def archive_grants(
+    database: DatabaseSettings,
+    *,
+    apply: bool = False,
+    limit: int = MAX_ARCHIVE_BATCH,
+) -> ArchiveResult:
+    """Count eligible grants or atomically replace them with UTC daily totals.
+
+    Count issuance and invalidation on their own dates. A legacy grant can
+    have a known invalidation date even when its issue date is unknown.
+    """
+    if not 1 <= limit <= MAX_ARCHIVE_BATCH:
+        raise ValueError("Invalid archive batch size")
+    retention = timedelta(days=database.lifetime_days + database.grace_days)
+    now = time_utils.utcnow().replace(microsecond=0)
+    cutoff = now - retention
+    eligible_on = database.legacy_before + retention if database.legacy_before else None
+    include_legacy = eligible_on is not None and now.date() >= eligible_on
+    with (
+        _connect(database) as connection,
+        cursor(
+            name=types.DatabaseOperation.ARCHIVE_GRANTS,
+            transaction=True,
+            immediate=apply,
+            connection=connection,
+            database_name=database.database,
+        ) as c,
+    ):
+        if not _has_archive(c):
+            raise ArchiveSchemaRequired
+        # Freeze one batch for both counters and deletion. Separate index ranges
+        # avoid scanning undated rows when their issue dates are unknown.
+        c.execute(
+            """
+            CREATE TEMP TABLE archive_batch AS
+            SELECT rowid AS id, created_at FROM tokens WHERE created_at <= ?
+            UNION ALL
+            SELECT rowid, created_at FROM tokens WHERE ? AND created_at IS NULL
+            LIMIT ?
+        """,
+            (int(cutoff.timestamp()), include_legacy, limit),
+        )
+        c.execute("SELECT COUNT(*), COUNT(*) - COUNT(created_at) FROM archive_batch")
+        count, legacy_count = c.fetchone()
+        if not include_legacy:
+            c.execute(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM tokens WHERE created_at IS NULL LIMIT ?)",
+                (limit,),
+            )
+            legacy_count = c.fetchone()[0]
+        result = ArchiveResult(count, cutoff, legacy_count, eligible_on, include_legacy)
+        if not apply or not count:
+            return result
+
+        c.execute(
+            """
+            INSERT INTO grant_stats (day, grants_issued)
+            SELECT date(created_at, 'unixepoch'), COUNT(*)
+            FROM archive_batch
+            GROUP BY 1
+            ON CONFLICT DO UPDATE SET
+                grants_issued = grants_issued + excluded.grants_issued
+            """,
+        )
+        c.execute(
+            """
+            INSERT INTO grant_stats (day, invalidations_observed)
+            SELECT date(last_updated_at, 'unixepoch'), COUNT(*)
+            FROM tokens WHERE rowid IN (SELECT id FROM archive_batch) AND token IS NULL
+            GROUP BY 1
+            ON CONFLICT DO UPDATE SET
+                invalidations_observed = invalidations_observed + excluded.invalidations_observed
+            """,
+        )
+        c.execute("DELETE FROM tokens WHERE rowid IN (SELECT id FROM archive_batch)")
+        return result
+
+
 @contextlib.contextmanager
 def cursor(
     name: types.DatabaseOperation,
@@ -144,6 +251,7 @@ def cursor(
     connection: sqlite3.Connection,
     database_name: str,
     transaction: bool = False,
+    immediate: bool = False,
 ) -> Generator[sqlite3.Cursor, None, None]:
     """Get SQLite cursor with automatic commit if no exceptions are raised."""
     start_time = time.monotonic()
@@ -165,7 +273,7 @@ def cursor(
                 ):
                     try:
                         if transaction:
-                            c.execute("BEGIN")
+                            c.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
                         yield c
                     except Exception as e:
                         span.record_exception(e)
@@ -291,8 +399,9 @@ def update(
     client_id: types.ClientId,
     token: types.EncryptedToken | None,
     database: DatabaseSettings,
+    expected_token: types.EncryptedToken | None = None,
 ) -> int:
-    """Update a client_id with a new encrypted token."""
+    """Refresh responses must match the ciphertext read before the upstream call."""
 
     now = time_utils.utcnow()
     with (
@@ -304,9 +413,18 @@ def update(
             database_name=database.database,
         ) as c,
     ):
+        # Legacy rows store bytes as BLOBs; newer rows use base64 TEXT.
         c.execute(
-            "UPDATE tokens SET token = ?, last_updated_at = ? WHERE client_id = ?",
-            (_prepare_token(token), _prepare_timestamp(now), str(client_id)),
+            "UPDATE tokens SET token = ?, last_updated_at = ? "
+            "WHERE client_id = ? AND token IS NOT NULL "
+            "AND (? IS NULL OR CAST(token AS BLOB) = ?)",
+            (
+                _prepare_token(token),
+                _prepare_timestamp(now),
+                str(client_id),
+                expected_token,
+                expected_token,
+            ),
         )
         trace.get_current_span().add_event("Update result", {"rows": c.rowcount})
         rowcount = int(c.rowcount)
@@ -315,7 +433,7 @@ def update(
 
 
 def token_state_counts(database: DatabaseSettings) -> dict[str, int]:
-    """Count stored token records by coarse database state."""
+    """Read retained and archived grants from one SQLite snapshot."""
 
     with _connect(database) as connection:
         return _token_state_counts(
@@ -329,9 +447,11 @@ def _token_state_counts(
     *,
     database_name: str,
 ) -> dict[str, int]:
+    archive = None
     try:
         with cursor(
             name=types.DatabaseOperation.COUNT_TOKEN_STATES,
+            transaction=True,
             connection=connection,
             database_name=database_name,
         ) as c:
@@ -344,11 +464,19 @@ def _token_state_counts(
                 """
             )
             row = c.fetchone()
+            if _has_archive(c):
+                c.execute(
+                    "SELECT SUM(grants_issued), SUM(invalidations_observed) FROM grant_stats"
+                )
+                archive = c.fetchone()
     except sqlite3.OperationalError as e:
         if str(e) != "no such table: tokens":
             raise
         row = None
 
-    present = int(row[0] or 0) if row is not None else 0
-    revoked = int(row[1] or 0) if row is not None else 0
-    return {"present": present, "revoked": revoked}
+    return {
+        "present": int(row[0] or 0) if row else 0,
+        "revoked": int(row[1] or 0) if row else 0,
+        "archived": int(archive[0] or 0) if archive else 0,
+        "archived_invalidations": int(archive[1] or 0) if archive else 0,
+    }

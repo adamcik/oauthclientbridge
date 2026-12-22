@@ -163,8 +163,22 @@ TokenGrantAgeHistogram = prometheus_client.Histogram(
 
 TokenStateGauge = prometheus_client.Gauge(
     "oauth_token_records",
-    "Stored token records by database state.",
+    "Retained records: present means a token is stored; revoked means it was cleared. Storage does not establish validity.",
     ["state"],
+    multiprocess_mode="mostrecent",
+    registry=registry,
+)
+
+GrantGauge = prometheus_client.Gauge(
+    "oauth_grants_issued",
+    "Grants issued across retained records and archived daily counts.",
+    multiprocess_mode="mostrecent",
+    registry=registry,
+)
+
+InvalidationGauge = prometheus_client.Gauge(
+    "oauth_grant_invalidations_observed",
+    "Grants observed invalid across retained records and archived daily counts.",
     multiprocess_mode="mostrecent",
     registry=registry,
 )
@@ -208,5 +222,7 @@ def set_build_info_metric(settings: TelemetrySettings) -> None:
 
 
 def set_token_state_counts_metric(counts: dict[str, int]) -> None:
-    for state, count in counts.items():
-        TokenStateGauge.labels(state=state).set(count)
+    for state in ("present", "revoked"):
+        TokenStateGauge.labels(state=state).set(counts[state])
+    GrantGauge.set(counts["present"] + counts["revoked"] + counts["archived"])
+    InvalidationGauge.set(counts["revoked"] + counts["archived_invalidations"])

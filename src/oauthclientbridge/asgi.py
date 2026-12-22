@@ -1,14 +1,28 @@
+import logging
 from contextlib import asynccontextmanager
 
-from anyio import create_task_group, to_thread
+from anyio import create_task_group, sleep, to_thread
 from starlette.applications import Starlette
 from starlette.middleware.sessions import SessionMiddleware
 
 from oauthclientbridge import bridge, db, oauth, observer, startup, telemetry
-from oauthclientbridge.asgi_context import AppContext, TokenStateRefresher
+from oauthclientbridge.asgi_context import AppContext
 from oauthclientbridge.proxy import ForwardedHeadersMiddleware
 from oauthclientbridge.routes import fallback, routes
-from oauthclientbridge.settings import Settings
+from oauthclientbridge.settings import DatabaseSettings, Settings
+
+logger = logging.getLogger(__name__)
+
+
+async def _publish_token_counts(database: DatabaseSettings) -> None:
+    """Keep scans off request paths and retain the last snapshot on failure."""
+    while True:
+        try:
+            counts = await to_thread.run_sync(db.token_state_counts, database)
+            telemetry.set_token_state_counts_metric(counts)
+        except Exception:
+            logger.exception("Could not refresh token counts")
+        await sleep(60)
 
 
 def create_app(
@@ -43,7 +57,6 @@ def _create_app(
     if settings.session_secret is None:
         raise ValueError("BRIDGE_SESSION_SECRET must be set for the ASGI adapter")
 
-    token_state_refresher = TokenStateRefresher(settings.database)
     client: oauth.HttpxUpstreamClient | None = None
     if fetch is None:
         client = oauth.create_httpx_upstream_client(
@@ -66,7 +79,8 @@ def _create_app(
             if client is not None:
                 await client.start()
             async with create_task_group() as group:
-                await token_state_refresher.start(group)
+                if settings.metrics_enabled:
+                    group.start_soon(_publish_token_counts, settings.database)
                 telemetry.start_asyncio_monitor(group, "main")
                 try:
                     yield
@@ -84,7 +98,6 @@ def _create_app(
     app.state.context = AppContext(
         settings=settings,
         oauth_bridge=oauth_bridge,
-        token_state_refresher=token_state_refresher,
         fallback_observer=fallback_observer,
         outcome_observer=outcome_observer,
     )
