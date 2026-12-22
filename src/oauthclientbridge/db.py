@@ -382,8 +382,9 @@ def update(
     client_id: types.ClientId,
     token: types.EncryptedToken | None,
     database: DatabaseSettings,
+    expected_token: types.EncryptedToken | None = None,
 ) -> int:
-    """Rotate or clear a token. Late responses must not undo or redate invalidation."""
+    """Refresh responses must match the ciphertext read before the upstream call."""
 
     now = time_utils.utcnow()
     with (
@@ -395,10 +396,18 @@ def update(
             database_name=database.database,
         ) as c,
     ):
+        # Legacy rows store bytes as BLOBs; newer rows use base64 TEXT.
         c.execute(
             "UPDATE tokens SET token = ?, last_updated_at = ? "
-            "WHERE client_id = ? AND token IS NOT NULL",
-            (_prepare_token(token), _prepare_timestamp(now), str(client_id)),
+            "WHERE client_id = ? AND token IS NOT NULL "
+            "AND (? IS NULL OR CAST(token AS BLOB) = ?)",
+            (
+                _prepare_token(token),
+                _prepare_timestamp(now),
+                str(client_id),
+                expected_token,
+                expected_token,
+            ),
         )
         trace.get_current_span().add_event("Update result", {"rows": c.rowcount})
         rowcount = int(c.rowcount)

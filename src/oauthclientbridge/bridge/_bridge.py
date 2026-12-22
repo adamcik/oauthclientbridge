@@ -325,7 +325,9 @@ class Bridge:
             refresh_token=result["refresh_token"],
         )
         if "error" in refresh_result:
-            return await self._handle_refresh_error(credentials, refresh_result)
+            return await self._handle_refresh_error(
+                credentials, refresh_result, record.encrypted_token
+            )
 
         if not oauth.validate_token(refresh_result):
             return self._token_error_response(
@@ -357,6 +359,7 @@ class Bridge:
                 credentials.client_id,
                 crypto.dumps(credentials.client_secret, modified),
                 self._settings.database,
+                record.encrypted_token,
             )
 
         telemetry.observe_token_grant_age_metric(record.created_at)
@@ -368,6 +371,7 @@ class Bridge:
         self,
         credentials: client.ClientCredentials,
         refresh_result: dict[str, Any],
+        expected_token: types.EncryptedToken,
     ) -> BridgeResult:
         refresh_outcome = oauth.token_endpoint_outcome(
             HTTPStatus.BAD_REQUEST,
@@ -377,15 +381,17 @@ class Bridge:
         )
         error = refresh_outcome.normalized_error or OAuthError.SERVER_ERROR
         if refresh_outcome.invalidate_refresh_token:
-            await execution.run_sync(
+            cleared = await execution.run_sync(
                 "db.update",
                 db.update,
                 credentials.client_id,
                 None,
                 self._settings.database,
+                expected_token,
             )
-            telemetry.record_refresh_token_invalidation_metric(error)
-            logger.warning("Revoking stored token after upstream invalid_grant")
+            if cleared:
+                telemetry.record_refresh_token_invalidation_metric(error)
+                logger.warning("Revoking stored token after upstream invalid_grant")
         elif error == OAuthError.TEMPORARILY_UNAVAILABLE:
             logger.warning(
                 "Token refresh failed",

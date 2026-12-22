@@ -460,6 +460,39 @@ async def test_token_rejects_revoked_grant(
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("initialized_database")
+@pytest.mark.parametrize("stale_error", [True, False])
+async def test_stale_refresh_responses_cannot_replace_a_rotated_token(
+    settings: Settings, stale_error: bool
+):
+    client_id = db.generate_id()
+    secret = crypto.generate_key()
+    original = crypto.dumps(secret, {"refresh_token": "original"})
+    rotated = crypto.dumps(secret, {"refresh_token": "rotated"})
+    form = {
+        "grant_type": "client_credentials",
+        "client_id": str(client_id),
+        "client_secret": secret,
+    }
+
+    # Complete the competing rotation between the lookup and upstream reply.
+    def rotate(*args: object, **kwargs: object) -> dict[str, str]:
+        assert db.update(client_id, rotated, settings.database) == 1
+        if stale_error:
+            return {"error": "invalid_grant"}
+        return {
+            "access_token": "access",
+            "token_type": "Bearer",
+            "refresh_token": "late",
+        }
+
+    refresh = bridge.Bridge(settings, AsyncMock(side_effect=rotate))
+    db.insert(client_id, original, settings.database)
+    await refresh.token(form=form, authorization=None, user_agent="")
+    assert db.lookup(client_id, settings.database).encrypted_token == rotated
+
+
+@pytest.mark.anyio
 async def test_token_refreshes_and_persists_new_refresh_token(
     settings: Settings,
     bridge_harness: BridgeHarness,
