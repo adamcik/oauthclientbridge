@@ -265,6 +265,37 @@ def test_archive_includes_undated_grants_only_after_grace(
         ).fetchall() == [(None, 3, 1), ("1970-01-01", 1, 1), ("2026-07-11", 1, 0)]
 
 
+def test_archive_loop_is_bounded_and_counts_each_grant_once(tmp_path: Path) -> None:
+    database = tmp_path / "sqlite.db"
+    env = {"DB_DATABASE": str(database), "DB_LEGACY_BEFORE": "2020-01-01"}
+    runner = CliRunner()
+    assert runner.invoke(cli.app, ["initdb"], env=env).exit_code == 0
+    with sqlite3.connect(database) as connection:
+        connection.executemany(
+            "INSERT INTO tokens VALUES (?, NULL, NULL, 1)",
+            [(str(i),) for i in range(1001)],
+        )
+        connection.execute("INSERT INTO tokens VALUES ('dated', 'token', 1, 1)")
+
+    args = ["archivedb", "--count-only"]
+    assert runner.invoke(cli.app, args, env=env).output.strip() == "1000"
+    for limit in ("0", "-1", "1001"):
+        assert (
+            runner.invoke(
+                cli.app, [*args, "--apply", "--limit", limit], env=env
+            ).exit_code
+            == 2
+        )
+    for expected, flags in [(1000, []), (1, ["--limit", "1"]), (1, []), (0, [])]:
+        run = runner.invoke(cli.app, [*args, "--apply", *flags], env=env)
+        assert run.exit_code == 0, run.output
+        assert run.output.strip() == str(expected)
+    with sqlite3.connect(database) as connection:
+        assert connection.execute(
+            "SELECT * FROM grant_stats ORDER BY day"
+        ).fetchall() == [(None, 1001, 0), ("1970-01-01", 1, 1001)]
+
+
 def test_archivedb_rolls_up_partial_days_once(tmp_path: Path) -> None:
     database = tmp_path / "sqlite.db"
     env = {"DB_DATABASE": str(database)}

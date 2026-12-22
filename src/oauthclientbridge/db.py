@@ -149,7 +149,7 @@ class ArchiveSchemaRequired(Exception):
 
 @dataclass(frozen=True)
 class ArchiveResult:
-    """One selection, including the undated population before any deletion."""
+    """One batch. When legacy rows are excluded, report up to one batch retained."""
 
     count: int
     cutoff: datetime
@@ -158,7 +158,7 @@ class ArchiveResult:
     includes_legacy: bool
 
 
-_ELIGIBLE = "(created_at <= :cutoff OR (created_at IS NULL AND :include_legacy))"
+MAX_ARCHIVE_BATCH = 1000
 
 
 def _has_archive(c: sqlite3.Cursor) -> bool:
@@ -170,18 +170,20 @@ def archive_grants(
     database: DatabaseSettings,
     *,
     apply: bool = False,
+    limit: int = MAX_ARCHIVE_BATCH,
 ) -> ArchiveResult:
     """Count eligible grants or atomically replace them with UTC daily totals.
 
     Count issuance and invalidation on their own dates. A legacy grant can
     have a known invalidation date even when its issue date is unknown.
     """
+    if not 1 <= limit <= MAX_ARCHIVE_BATCH:
+        raise ValueError("Invalid archive batch size")
     retention = timedelta(days=database.lifetime_days + database.grace_days)
     now = time_utils.utcnow().replace(microsecond=0)
     cutoff = now - retention
     eligible_on = database.legacy_before + retention if database.legacy_before else None
     include_legacy = eligible_on is not None and now.date() >= eligible_on
-    params = {"cutoff": int(cutoff.timestamp()), "include_legacy": include_legacy}
     with (
         _connect(database) as connection,
         cursor(
@@ -194,38 +196,51 @@ def archive_grants(
     ):
         if not _has_archive(c):
             raise ArchiveSchemaRequired
+        # Freeze one batch for both counters and deletion. Separate index ranges
+        # avoid scanning undated rows when their issue dates are unknown.
         c.execute(
-            f"SELECT COUNT(*) FILTER (WHERE {_ELIGIBLE}), COUNT(*) - COUNT(created_at) FROM tokens",
-            params,
+            """
+            CREATE TEMP TABLE archive_batch AS
+            SELECT rowid AS id, created_at FROM tokens WHERE created_at <= ?
+            UNION ALL
+            SELECT rowid, created_at FROM tokens WHERE ? AND created_at IS NULL
+            LIMIT ?
+        """,
+            (int(cutoff.timestamp()), include_legacy, limit),
         )
+        c.execute("SELECT COUNT(*), COUNT(*) - COUNT(created_at) FROM archive_batch")
         count, legacy_count = c.fetchone()
+        if not include_legacy:
+            c.execute(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM tokens WHERE created_at IS NULL LIMIT ?)",
+                (limit,),
+            )
+            legacy_count = c.fetchone()[0]
         result = ArchiveResult(count, cutoff, legacy_count, eligible_on, include_legacy)
         if not apply or not count:
             return result
 
         c.execute(
-            f"""
+            """
             INSERT INTO grant_stats (day, grants_issued)
             SELECT date(created_at, 'unixepoch'), COUNT(*)
-            FROM tokens WHERE {_ELIGIBLE}
+            FROM archive_batch
             GROUP BY 1
             ON CONFLICT DO UPDATE SET
                 grants_issued = grants_issued + excluded.grants_issued
             """,
-            params,
         )
         c.execute(
-            f"""
+            """
             INSERT INTO grant_stats (day, invalidations_observed)
             SELECT date(last_updated_at, 'unixepoch'), COUNT(*)
-            FROM tokens WHERE {_ELIGIBLE} AND token IS NULL
+            FROM tokens WHERE rowid IN (SELECT id FROM archive_batch) AND token IS NULL
             GROUP BY 1
             ON CONFLICT DO UPDATE SET
                 invalidations_observed = invalidations_observed + excluded.invalidations_observed
             """,
-            params,
         )
-        c.execute(f"DELETE FROM tokens WHERE {_ELIGIBLE}", params)
+        c.execute("DELETE FROM tokens WHERE rowid IN (SELECT id FROM archive_batch)")
         return result
 
 

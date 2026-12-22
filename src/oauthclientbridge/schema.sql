@@ -5,6 +5,7 @@ create table if not exists tokens(
   last_updated_at integer
 );
 -- TODO: Consider WITHOUT ROWID;?
+create index if not exists tokens_created_at on tokens(created_at);
 
 create table if not exists grant_stats(
   day text, -- UTC YYYY-MM-DD; NULL groups events with unknown dates.

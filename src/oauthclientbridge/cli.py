@@ -104,6 +104,16 @@ def upgradedb() -> None:
 
 @app.command()
 def archivedb(
+    limit: Annotated[
+        int, Option(min=1, max=db.MAX_ARCHIVE_BATCH, help="Maximum grants in this run.")
+    ] = db.MAX_ARCHIVE_BATCH,
+    count_only: Annotated[
+        bool,
+        Option(
+            "--count-only",
+            help="Print only the batch size; zero means no eligible grants.",
+        ),
+    ] = False,
     lifetime_days: Annotated[
         int | None, Option(min=1, help="Override DB_LIFETIME_DAYS.")
     ] = None,
@@ -120,7 +130,7 @@ def archivedb(
         bool, Option("--apply", help="Save counts and delete rows.")
     ] = False,
 ) -> None:
-    """Preview replacing old grants with daily counts (Spotify defaults).
+    """Preview one batch of old grants. Repeat --apply until the count is zero.
 
     Use only for providers with a fixed grant lifetime. Archived clients become
     unknown and no longer qualify for the revoked-grant workaround. Grants with
@@ -147,14 +157,21 @@ def archivedb(
                 "Expected YYYY-MM-DD", param_hint="--legacy-before"
             ) from exc
     try:
-        result = db.archive_grants(database, apply=apply)
+        result = db.archive_grants(database, apply=apply, limit=limit)
     except db.ArchiveSchemaRequired as exc:
         typer.echo("Run oauthclientbridge upgradedb before archiving.", err=True)
         raise typer.Exit(1) from exc
+    if count_only:
+        typer.echo(result.count)
+        return
     action = "Archived" if apply else "Would archive"
-    typer.echo(f"{action} {result.count} grants (cutoff: {result.cutoff} inclusive).")
+    typer.echo(
+        f"{action} {result.count} grants (limit: {limit}, cutoff: {result.cutoff} inclusive)."
+    )
     if result.legacy_count:
         status = "Including" if result.includes_legacy else "Retaining"
+        if not result.includes_legacy and result.legacy_count == limit:
+            status = "Retaining at least"
         detail = (
             f"issued before {database.legacy_before} UTC, eligible on {result.legacy_eligible_on} UTC"
             if result.legacy_eligible_on
