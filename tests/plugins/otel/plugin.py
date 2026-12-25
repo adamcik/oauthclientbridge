@@ -10,7 +10,7 @@ from pytest_otel_capture import (
     reset_otel_once,
 )
 
-from oauthclientbridge import telemetry
+from oauthclientbridge import execution, telemetry
 from oauthclientbridge.settings import TelemetryComponent, TelemetrySettings
 
 
@@ -25,7 +25,9 @@ def fixture_reset_otel_once() -> Generator[None, None, None]:
 
 
 @pytest.fixture(name="otel_mock")
-def fixture_otel_mock() -> Generator[OTelMocker, None, None]:
+def fixture_otel_mock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Generator[OTelMocker, None, None]:
     settings = TelemetrySettings(
         components={
             TelemetryComponent.TRACING,
@@ -47,6 +49,9 @@ def fixture_otel_mock() -> Generator[OTelMocker, None, None]:
     with OTelMocker(log_exporter, span_exporter, metric_reader) as mocker:
         telemetry.init_metrics(settings, metric_reader)
         telemetry.init_tracing(settings, mocker.span_processor)
+        # Each test installs a provider; cached tracers otherwise export to an
+        # earlier test's span processor instead of this test's exporter.
+        monkeypatch.setattr(execution, "tracer", trace.get_tracer(execution.__name__))
         yield mocker
 
 
