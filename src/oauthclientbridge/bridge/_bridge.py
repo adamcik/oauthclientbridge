@@ -286,36 +286,8 @@ class Bridge:
                 "db.lookup", db.lookup, credentials.client_id, self._settings.database
             )
         except LookupError:
-            workaround_response = self._revoked_grant_workaround_response(user_agent)
-            if workaround_response is not None:
-                try:
-                    repeated = await execution.run_sync(
-                        "db.track_unknown_client_retry",
-                        db.track_unknown_client_retry,
-                        credentials.client_id,
-                        self._settings.database,
-                    )
-                except db.Error:
-                    # Compatibility tracking must not turn a normal rejection into 500.
-                    logger.warning(
-                        "Unable to track unknown client retry; retaining invalid_client",
-                        exc_info=True,
-                    )
-                else:
-                    if repeated:
-                        logger.warning("Serving unknown client retry workaround token")
-                        telemetry.record_workaround_metric("unknown_client")
-                        trace.get_current_span().add_event(
-                            "Served unknown client retry workaround token"
-                        )
-                        return BridgeResult(
-                            BridgeResponse(
-                                status=HTTPStatus.OK, body=workaround_response
-                            ),
-                            None,
-                        )
-            return self._token_error_response(
-                OAuthError.INVALID_CLIENT, "Client not known."
+            return await self._unknown_client_response(
+                credentials.client_id, user_agent
             )
 
         if record.encrypted_token is None:
@@ -393,6 +365,40 @@ class Bridge:
         telemetry.observe_token_grant_age_metric(record.created_at)
         return BridgeResult(
             BridgeResponse(status=HTTPStatus.OK, body=refresh_result), None
+        )
+
+    async def _unknown_client_response(
+        self, client_id: types.ClientId, user_agent: str
+    ) -> BridgeResult:
+        workaround_response = self._revoked_grant_workaround_response(user_agent)
+        if workaround_response is not None:
+            try:
+                repeated = await execution.run_sync(
+                    "db.track_unknown_client_retry",
+                    db.track_unknown_client_retry,
+                    client_id,
+                    self._settings.database,
+                )
+            except db.Error:
+                # Compatibility tracking must not turn a normal rejection into 500.
+                logger.warning(
+                    "Unable to track unknown client retry; retaining invalid_client",
+                    exc_info=True,
+                )
+            else:
+                if repeated:
+                    logger.warning("Serving unknown client retry workaround token")
+                    telemetry.record_workaround_metric("unknown_client")
+                    trace.get_current_span().add_event(
+                        "Served unknown client retry workaround token"
+                    )
+                    return BridgeResult(
+                        BridgeResponse(status=HTTPStatus.OK, body=workaround_response),
+                        None,
+                    )
+
+        return self._token_error_response(
+            OAuthError.INVALID_CLIENT, "Client not known."
         )
 
     async def _handle_refresh_error(
