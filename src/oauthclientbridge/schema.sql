@@ -15,3 +15,10 @@ create table if not exists grant_stats(
 
 -- SQLite permits multiple NULLs in an ordinary unique index.
 create unique index if not exists grant_stats_day on grant_stats(coalesce(day, ''));
+
+-- Short-lived compatibility hints, independent of grant history and statistics.
+create table if not exists unknown_client_retries(
+  client_id text primary key,
+  expires_at integer not null
+);
+create index if not exists unknown_client_retries_expiry on unknown_client_retries(expires_at);

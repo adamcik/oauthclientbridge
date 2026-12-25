@@ -81,6 +81,17 @@ def record_invalid_client_id_trace(client_id: str) -> None:
     trace.get_current_span().add_event("invalid_client_id", {"client_id": client_id})
 
 
+def record_unknown_client_retry_trace(
+    outcome: str, *, expired: int, evicted: int
+) -> None:
+    current_span = trace.get_current_span()
+    current_span.set_attribute("oauth.unknown_client_retry.outcome", outcome)
+    current_span.add_event(
+        "Unknown client retry check",
+        {"outcome": outcome, "expired": expired, "evicted": evicted},
+    )
+
+
 def record_oauth_error_trace(
     error: str,
     description: str,

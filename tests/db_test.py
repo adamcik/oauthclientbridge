@@ -1,10 +1,14 @@
+import contextlib
 import sqlite3
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
+import freezegun
 import pytest
 
 from oauthclientbridge import db, types
@@ -126,6 +130,157 @@ def test_lookup(case: LookupCase, cursor: sqlite3.Cursor, database: DatabaseSett
 def test_lookup_missing(database: DatabaseSettings):
     with pytest.raises(LookupError):
         db.lookup(CLIENT_ID, database)
+
+
+def test_unknown_client_retry_expires_without_sliding_on_hits(
+    database: DatabaseSettings,
+) -> None:
+    database.unknown_client_retry_ttl_seconds = 60
+    with freezegun.freeze_time("2026-12-25") as clock:
+        assert not db.track_unknown_client_retry(CLIENT_ID, database)
+        clock.tick(59)
+        assert db.track_unknown_client_retry(CLIENT_ID, database)
+        clock.tick(1)
+        assert not db.track_unknown_client_retry(CLIENT_ID, database)
+        assert db.track_unknown_client_retry(CLIENT_ID, database)
+
+
+def test_unknown_client_retry_hits_do_not_need_the_sqlite_writer(
+    database: DatabaseSettings,
+) -> None:
+    assert not db.track_unknown_client_retry(CLIENT_ID, database)
+    database.timeout = 0
+    with sqlite3.connect(database.database) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        assert db.track_unknown_client_retry(CLIENT_ID, database)
+
+
+def test_unknown_client_retry_serializes_concurrent_first_sightings(
+    database: DatabaseSettings,
+) -> None:
+    start = threading.Barrier(8, timeout=5)
+
+    def observe(_: int) -> bool:
+        start.wait()
+        return db.track_unknown_client_retry(CLIENT_ID, database)
+
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        results = list(workers.map(observe, range(8)))
+    assert results.count(False) == 1
+    assert results.count(True) == 7
+
+
+@dataclass(frozen=True)
+class RetryConnectionDelayCase:
+    id: str
+    seeded: bool
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        RetryConnectionDelayCase(id="first-observation", seeded=False),
+        RetryConnectionDelayCase(id="expired-hit", seeded=True),
+    ],
+    ids=lambda case: case.id,
+)
+def test_unknown_client_retry_checks_time_after_connection_delay(
+    case: RetryConnectionDelayCase,
+    database: DatabaseSettings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database.unknown_client_retry_ttl_seconds = 1
+    original_connect = db._connect  # pyright: ignore[reportPrivateUsage] # Direct DB connection-delay test.
+    with freezegun.freeze_time("2026-12-25") as clock:
+        if case.seeded:
+            assert not db.track_unknown_client_retry(CLIENT_ID, database)
+
+        @contextlib.contextmanager
+        def delayed_connect(settings):
+            with original_connect(settings) as connection:
+                clock.tick(2)
+                yield connection
+
+        with monkeypatch.context() as delay:
+            delay.setattr(db, "_connect", delayed_connect)
+            assert not db.track_unknown_client_retry(CLIENT_ID, database)
+        assert db.unknown_client_retry_counts(database) == {"active": 1, "expired": 0}
+        assert db.track_unknown_client_retry(CLIENT_ID, database)
+
+
+def test_unknown_client_retry_starts_retention_after_acquiring_writer(
+    database: DatabaseSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database.unknown_client_retry_ttl_seconds = 1
+    waiting = threading.Event()
+    original_cursor = db.cursor
+
+    @contextlib.contextmanager
+    def signaling_cursor(**kwargs):
+        if kwargs.get("immediate"):
+            waiting.set()
+        with original_cursor(**kwargs) as cursor:
+            yield cursor
+
+    with freezegun.freeze_time("2026-12-25") as clock:
+        with monkeypatch.context() as signal:
+            signal.setattr(db, "cursor", signaling_cursor)
+            with sqlite3.connect(database.database) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                with ThreadPoolExecutor(max_workers=1) as workers:
+                    result = workers.submit(
+                        db.track_unknown_client_retry, CLIENT_ID, database
+                    )
+                    try:
+                        assert waiting.wait(5)
+                        clock.tick(2)
+                    finally:
+                        writer.rollback()
+                    assert result.result(timeout=5) is False
+        assert db.unknown_client_retry_counts(database) == {"active": 1, "expired": 0}
+        assert db.track_unknown_client_retry(CLIENT_ID, database)
+
+
+def test_unknown_client_retry_evicts_earliest_expiry_and_leaves_stats_unchanged(
+    database: DatabaseSettings, cursor: sqlite3.Cursor
+) -> None:
+    database.unknown_client_retry_max_entries = 2
+    database.unknown_client_retry_ttl_seconds = 60
+    second, third = db.generate_id(), db.generate_id()
+    before = db.token_state_counts(database)
+    with freezegun.freeze_time("2026-12-25") as clock:
+        assert not db.track_unknown_client_retry(CLIENT_ID, database)
+        clock.tick(1)
+        assert not db.track_unknown_client_retry(second, database)
+        clock.tick(1)
+        assert not db.track_unknown_client_retry(third, database)
+        assert db.track_unknown_client_retry(second, database)
+        assert db.track_unknown_client_retry(third, database)
+        cursor.execute("SELECT COUNT(*) FROM unknown_client_retries")
+        assert cursor.fetchone()[0] == 2
+        assert not db.track_unknown_client_retry(CLIENT_ID, database)
+    assert db.token_state_counts(database) == before
+
+
+def test_unknown_client_retry_prunes_expired_markers_on_a_miss(
+    database: DatabaseSettings, cursor: sqlite3.Cursor
+) -> None:
+    database.unknown_client_retry_ttl_seconds = 60
+    with freezegun.freeze_time("2026-12-25") as clock:
+        assert not db.track_unknown_client_retry(CLIENT_ID, database)
+        clock.tick(60)
+        assert not db.track_unknown_client_retry(db.generate_id(), database)
+        cursor.execute("SELECT COUNT(*) FROM unknown_client_retries")
+        assert cursor.fetchone()[0] == 1
+
+
+def test_upgrade_adds_unknown_client_retry_tracking(database: DatabaseSettings) -> None:
+    with sqlite3.connect(database.database) as connection:
+        connection.execute("DROP TABLE unknown_client_retries")
+    db.upgrade(database)
+    db.upgrade(database)
+    assert not db.track_unknown_client_retry(CLIENT_ID, database)
+    assert db.track_unknown_client_retry(CLIENT_ID, database)
 
 
 def test_is_initialized_uses_check_tokens_table_operation_name(

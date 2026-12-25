@@ -226,3 +226,12 @@ workaround for clients that do not back off on token refresh `invalid_grant`
 responses but do stop retrying after a `401` from the provider Web API. By
 provoking that upstream `401`, the bridge avoids repeated refresh attempts from
 those clients against a grant it already knows is dead.
+
+The same User-Agent matcher enables a retry fallback for unknown or archived
+clients: the first request returns `401 invalid_client`; repeats receive the
+synthetic token while a bounded SQLite retry marker remains. Run `upgradedb`
+before using this with an existing database. Markers contain no secrets and do
+not contribute to grant statistics. `DB_UNKNOWN_CLIENT_RETRY_TTL_SECONDS`
+(default 3600) and `DB_UNKNOWN_CLIENT_RETRY_MAX_ENTRIES` (default 10000) bound
+retention and size. Repeats do not extend expiry; expired markers are removed
+on subsequent first sightings, and capacity pressure evicts the earliest expiry.
