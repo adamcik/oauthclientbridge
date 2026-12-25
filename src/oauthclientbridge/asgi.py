@@ -22,11 +22,13 @@ async def _publish_database_counts(database: DatabaseSettings) -> None:
             telemetry.set_token_state_counts_metric(counts)
         except Exception:
             logger.exception("Could not refresh token counts")
+
         try:
             counts = await to_thread.run_sync(db.unknown_client_retry_counts, database)
             telemetry.set_unknown_client_retry_counts_metric(counts)
         except Exception:
             logger.exception("Could not refresh unknown client retry counts")
+
         await sleep(60)
 
 
