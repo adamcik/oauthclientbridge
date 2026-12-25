@@ -244,6 +244,16 @@ class DatabaseSettings(_CredentialSettings):
     legacy_before: date | None = None
     """All undated grants must predate this UTC date. Omit to retain them."""
 
+    unknown_client_retry_ttl_seconds: int = Field(default=3600, ge=1)
+    """Remember unknown clients for this long so retries can receive the workaround.
+
+    Shared by workers using this database. Repeated requests do not extend expiry;
+    expired markers are removed when another marker is recorded.
+    """
+
+    unknown_client_retry_max_entries: int = Field(default=10000, ge=1)
+    """Maximum retry markers; recording a new client evicts the earliest expiry."""
+
     timeout: float = 5
     """SQlite3 database timeout to use at "connection" time."""
 
@@ -466,8 +476,12 @@ class Settings(_CredentialSettings):
     User-Agent matcher controlling the revoked-grant workaround. When a request
     to /token is for a client whose stored token is already locally revoked,
     and the request User-Agent matches this regular expression, the bridge
-    returns a synthetic bearer token instead of 400 invalid_grant. This
-    deliberately provokes an upstream 401 from the provider API so affected
+    returns a synthetic bearer token instead of 400 invalid_grant. Unknown
+    clients receive 401 invalid_client first, then the same synthetic token on
+    repeat requests while their SQLite retry marker remains. Only matching
+    User-Agents record markers; malformed credentials and wrong secrets for
+    retained grants never qualify. Existing databases need upgradedb first.
+    This deliberately provokes an upstream 401 from the provider API so affected
     clients stop retrying refresh failures against the bridge. Empty or unset
     disables the workaround.
     """

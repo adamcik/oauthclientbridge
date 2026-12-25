@@ -14,7 +14,7 @@ from oauthclientbridge.settings import DatabaseSettings, Settings
 logger = logging.getLogger(__name__)
 
 
-async def _publish_token_counts(database: DatabaseSettings) -> None:
+async def _publish_database_counts(database: DatabaseSettings) -> None:
     """Keep scans off request paths and retain the last snapshot on failure."""
     while True:
         try:
@@ -22,6 +22,13 @@ async def _publish_token_counts(database: DatabaseSettings) -> None:
             telemetry.set_token_state_counts_metric(counts)
         except Exception:
             logger.exception("Could not refresh token counts")
+
+        try:
+            counts = await to_thread.run_sync(db.unknown_client_retry_counts, database)
+            telemetry.set_unknown_client_retry_counts_metric(counts)
+        except Exception:
+            logger.exception("Could not refresh unknown client retry counts")
+
         await sleep(60)
 
 
@@ -80,7 +87,7 @@ def _create_app(
                 await client.start()
             async with create_task_group() as group:
                 if settings.metrics_enabled:
-                    group.start_soon(_publish_token_counts, settings.database)
+                    group.start_soon(_publish_database_counts, settings.database)
                 telemetry.start_asyncio_monitor(group, "main")
                 try:
                     yield

@@ -29,6 +29,9 @@ class DatabaseOperation(StrEnum):
     UPDATE_TOKEN = "update_token"
     COUNT_TOKEN_STATES = "count_token_states"
     ARCHIVE_GRANTS = "archive_grants"
+    TRACK_UNKNOWN_CLIENT_RETRY = "track_unknown_client_retry"
+    LOOKUP_UNKNOWN_CLIENT_RETRY = "lookup_unknown_client_retry"
+    COUNT_UNKNOWN_CLIENT_RETRIES = "count_unknown_client_retries"
 
 
 class DatabaseError(StrEnum):

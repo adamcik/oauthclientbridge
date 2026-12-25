@@ -154,6 +154,28 @@ WorkaroundCounter = prometheus_client.Counter(
     registry=registry,
 )
 
+UnknownClientRetryCounter = prometheus_client.Counter(
+    "oauth_unknown_client_retry_checks_total",
+    "Eligible unknown-client retry checks by outcome, once per check.",
+    ["outcome"],
+    registry=registry,
+)
+
+UnknownClientRetryRemovalCounter = prometheus_client.Counter(
+    "oauth_unknown_client_retry_removals_total",
+    "Committed retry-marker removals by reason.",
+    ["reason"],
+    registry=registry,
+)
+
+UnknownClientRetryRecordGauge = prometheus_client.Gauge(
+    "oauth_unknown_client_retry_records",
+    "Background snapshot of retry markers; expired entries await cleanup on a miss.",
+    ["state"],
+    multiprocess_mode="mostrecent",
+    registry=registry,
+)
+
 TokenGrantAgeHistogram = prometheus_client.Histogram(
     "oauth_token_grant_age_seconds",
     "Age of successfully used stored token grants.",
@@ -226,3 +248,8 @@ def set_token_state_counts_metric(counts: dict[str, int]) -> None:
         TokenStateGauge.labels(state=state).set(counts[state])
     GrantGauge.set(counts["present"] + counts["revoked"] + counts["archived"])
     InvalidationGauge.set(counts["revoked"] + counts["archived_invalidations"])
+
+
+def set_unknown_client_retry_counts_metric(counts: dict[str, int]) -> None:
+    for state in ("active", "expired"):
+        UnknownClientRetryRecordGauge.labels(state=state).set(counts[state])

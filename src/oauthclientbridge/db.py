@@ -395,6 +395,117 @@ def lookup(client_id: types.ClientId, database: DatabaseSettings) -> TokenRecord
     )
 
 
+def track_unknown_client_retry(
+    client_id: types.ClientId, database: DatabaseSettings
+) -> bool:
+    """Remember a first rejection across workers, without storing client secrets.
+
+    Hits are read-only and do not extend retention. Serialize misses, eviction,
+    and insertion so concurrent workers agree on which request is the first.
+    False means a first-observation marker was committed. This table is a
+    bounded compatibility cache, not evidence of a grant.
+    """
+    try:
+        result = _track_unknown_client_retry(client_id, database)
+    except Error:
+        telemetry.record_unknown_client_retry("error")
+        raise
+    telemetry.record_unknown_client_retry(
+        "repeat" if result.repeated else "first_seen",
+        expired=result.expired,
+        evicted=result.evicted,
+    )
+    return result.repeated
+
+
+def unknown_client_retry_counts(database: DatabaseSettings) -> dict[str, int]:
+    """Read cache occupancy without deleting markers or counting them as grants."""
+    now = int(time_utils.utcnow().timestamp())
+    with (
+        _connect(database) as connection,
+        cursor(
+            name=types.DatabaseOperation.COUNT_UNKNOWN_CLIENT_RETRIES,
+            connection=connection,
+            database_name=database.database,
+        ) as c,
+    ):
+        c.execute(
+            "SELECT COALESCE(SUM(expires_at > ?), 0), "
+            "COALESCE(SUM(expires_at <= ?), 0) FROM unknown_client_retries",
+            (now, now),
+        )
+        active, expired = c.fetchone()
+    return {"active": int(active), "expired": int(expired)}
+
+
+@dataclass(frozen=True)
+class _UnknownClientRetryResult:
+    """The committed outcome; counters must not count rolled-back removals."""
+
+    repeated: bool
+    expired: int = 0
+    evicted: int = 0
+
+
+def _track_unknown_client_retry(
+    client_id: types.ClientId, database: DatabaseSettings
+) -> _UnknownClientRetryResult:
+    with (
+        _connect(database) as connection,
+        cursor(
+            name=types.DatabaseOperation.LOOKUP_UNKNOWN_CLIENT_RETRY,
+            connection=connection,
+            database_name=database.database,
+        ) as c,
+    ):
+        c.execute(
+            "SELECT expires_at FROM unknown_client_retries WHERE client_id = ?",
+            (str(client_id),),
+        )
+        row = c.fetchone()
+        now = int(time_utils.utcnow().timestamp())
+        if row is not None and int(row[0]) > now:
+            return _UnknownClientRetryResult(repeated=True)
+
+        with cursor(
+            name=types.DatabaseOperation.TRACK_UNKNOWN_CLIENT_RETRY,
+            transaction=True,
+            immediate=True,
+            connection=connection,
+            database_name=database.database,
+        ) as writer:
+            writer.execute(
+                "SELECT expires_at FROM unknown_client_retries WHERE client_id = ?",
+                (str(client_id),),
+            )
+            row = writer.fetchone()
+            now = int(time_utils.utcnow().timestamp())
+            if row is not None and int(row[0]) > now:
+                return _UnknownClientRetryResult(repeated=True)
+
+            writer.execute(
+                "DELETE FROM unknown_client_retries WHERE expires_at <= ?", (now,)
+            )
+            expired = writer.rowcount
+            writer.execute("SELECT COUNT(*) FROM unknown_client_retries")
+            count = int(writer.fetchone()[0])
+            remove = count - database.unknown_client_retry_max_entries + 1
+            evicted = 0
+            if remove > 0:
+                writer.execute(
+                    "DELETE FROM unknown_client_retries WHERE client_id IN "
+                    "(SELECT client_id FROM unknown_client_retries "
+                    "ORDER BY expires_at, rowid LIMIT ?)",
+                    (remove,),
+                )
+                evicted = writer.rowcount
+            writer.execute(
+                "INSERT INTO unknown_client_retries (client_id, expires_at) VALUES (?, ?)",
+                (str(client_id), now + database.unknown_client_retry_ttl_seconds),
+            )
+    return _UnknownClientRetryResult(repeated=False, expired=expired, evicted=evicted)
+
+
 def update(
     client_id: types.ClientId,
     token: types.EncryptedToken | None,

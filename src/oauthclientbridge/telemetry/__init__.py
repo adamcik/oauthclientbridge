@@ -46,11 +46,13 @@ __all__ = [
     "record_refresh_token_response_metric",
     "record_retry_decision_metric",
     "record_server_error_metric",
+    "record_unknown_client_retry",
     "record_workaround_metric",
     "request_lifecycle_observer",
     "set_build_info_metric",
     "set_client_id_context",
     "set_token_state_counts_metric",
+    "set_unknown_client_retry_counts_metric",
     "start_asyncio_monitor",
     "uninstrument",
 ]
@@ -84,7 +86,8 @@ type ClientResponseStatus = Literal[
     "transport_unavailable",
     "unknown_exception",
 ]
-type Workaround = Literal["revoked_grant"]
+type Workaround = Literal["revoked_grant", "unknown_client"]
+type UnknownClientRetryOutcome = Literal["first_seen", "repeat", "error"]
 
 otel_log_attributes = _resources.otel_log_attributes
 
@@ -93,6 +96,25 @@ request_lifecycle_observer = _lifecycle.RequestLifecycleObserver
 observe_token_grant_age_metric = _prometheus.observe_token_grant_age_metric
 set_build_info_metric = _prometheus.set_build_info_metric
 set_token_state_counts_metric = _prometheus.set_token_state_counts_metric
+set_unknown_client_retry_counts_metric = (
+    _prometheus.set_unknown_client_retry_counts_metric
+)
+
+
+def record_unknown_client_retry(
+    outcome: UnknownClientRetryOutcome, *, expired: int = 0, evicted: int = 0
+) -> None:
+    """Record one completed retry check and only committed marker removals."""
+    _prometheus.UnknownClientRetryCounter.labels(outcome=outcome).inc()
+    if expired:
+        _prometheus.UnknownClientRetryRemovalCounter.labels(reason="expired").inc(
+            expired
+        )
+    if evicted:
+        _prometheus.UnknownClientRetryRemovalCounter.labels(reason="capacity").inc(
+            evicted
+        )
+    _otel.record_unknown_client_retry_trace(outcome, expired=expired, evicted=evicted)
 
 
 def start_asyncio_monitor(task_spawner: abc.TaskGroup, name: str) -> None:
