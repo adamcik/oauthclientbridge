@@ -96,4 +96,5 @@ ignore = [
 known-local-folder = ["src"]
 
 [tool.uv]
+exclude-newer = "1 week"
 required-version = ">=0.7.20"
