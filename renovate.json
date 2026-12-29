@@ -2,7 +2,8 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "github>adamcik/renovate-config:application",
-    "github>adamcik/renovate-config:automerge"
+    "github>adamcik/renovate-config:automerge",
+    "github>adamcik/renovate-config:uv-lock-maintenance"
   ],
   "packageRules": [
     {
@@ -10,14 +11,6 @@
       "matchPackageNames": ["flask", "werkzeug", "jinja2", "itsdangerous"],
       "groupName": "Flask stack",
       "groupSlug": null
-    },
-    {
-      "description": "uv maintenance has no release timestamp; CI checks each artifact before manual merge",
-      "matchManagers": ["pep621"],
-      "matchUpdateTypes": ["lockFileMaintenance"],
-      "matchFileNames": ["/^uv\\.lock$/"],
-      "minimumReleaseAgeBehaviour": "timestamp-optional",
-      "automerge": false
     }
   ]
 }
