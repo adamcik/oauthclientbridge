@@ -178,9 +178,10 @@ in
               sqlite_as(app, "INSERT INTO probe VALUES(99); VACUUM;")
               machine.succeed(sync)
               expected = sqlite_as(app, "SELECT count(*) FROM probe;").strip()
-              machine.succeed("rm -f /var/lib/backup-test/restored.db")
-              machine.succeed(f"runuser -u backup -- litestream restore -config ${backupConfig} -o /var/lib/backup-test/restored.db {state}/sqlite.db")
-              assert machine.succeed("runuser -u backup -- sqlite3 -readonly /var/lib/backup-test/restored.db 'SELECT count(*) FROM probe;'").strip() == expected
+              # Restores can leave persistent WAL sidecars; isolate each startup-order scenario.
+              restored = f"/var/lib/backup-test/restored-{first}.db"
+              machine.succeed(f"runuser -u backup -- litestream restore -config ${backupConfig} -o {restored} {state}/sqlite.db")
+              assert machine.succeed(f"runuser -u backup -- sqlite3 -readonly {restored} 'SELECT count(*) FROM probe;'").strip() == expected
               machine.fail(f"runuser -u proxy -- cat {state}/sqlite.db")
               machine.fail(f"runuser -u oauthclientbridge-beta -- cat {state}/sqlite.db")
     '';

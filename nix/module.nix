@@ -268,37 +268,40 @@ in {
       ])
       instances);
 
-    users.users = lib.mapAttrs' (name: _:
-      lib.nameValuePair (unitName name) {
-        isSystemUser = true;
-        group = unitName name;
-      })
-    instances;
-    users.groups = lib.mapAttrs' (name: instance:
-      lib.nameValuePair (unitName name) {
-        members = instance.databaseAccessUsers;
-      })
-    instances;
+    users.users =
+      lib.mapAttrs' (name: _:
+        lib.nameValuePair (unitName name) {
+          isSystemUser = true;
+          group = unitName name;
+        })
+      instances;
+    users.groups =
+      lib.mapAttrs' (name: instance:
+        lib.nameValuePair (unitName name) {
+          members = instance.databaseAccessUsers;
+        })
+      instances;
     systemd.tmpfiles.rules = lib.concatLists (lib.mapAttrsToList (name: _: [
         "d /run/oauthclientbridge/${name} 0755 root root -"
         "d /run/oauthclientbridge/${name}/private 0700 ${unitName name} ${unitName name} -"
       ])
       instances);
     systemd.services = lib.foldl' lib.recursiveUpdate {} (lib.mapAttrsToList instanceServices instances);
-    systemd.sockets = lib.mapAttrs' (name: instance:
-      lib.nameValuePair (unitName name) {
-        wantedBy = ["sockets.target"];
-        requires = ["systemd-tmpfiles-setup.service"];
-        after = ["systemd-tmpfiles-setup.service"];
-        socketConfig = {
-          ListenStream = instance.socketPath;
-          SocketUser = unitName name;
-          SocketGroup = instance.socketGroup;
-          SocketMode = "0660";
-          RemoveOnStop = true;
-        };
-      })
-    instances;
+    systemd.sockets =
+      lib.mapAttrs' (name: instance:
+        lib.nameValuePair (unitName name) {
+          wantedBy = ["sockets.target"];
+          requires = ["systemd-tmpfiles-setup.service"];
+          after = ["systemd-tmpfiles-setup.service"];
+          socketConfig = {
+            ListenStream = instance.socketPath;
+            SocketUser = unitName name;
+            SocketGroup = instance.socketGroup;
+            SocketMode = "0660";
+            RemoveOnStop = true;
+          };
+        })
+      instances;
     systemd.timers = lib.mapAttrs' (name: instance:
       lib.nameValuePair "${unitName name}-cleandb" {
         wantedBy = ["timers.target"];
